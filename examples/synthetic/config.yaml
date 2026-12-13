@@ -1,0 +1,25 @@
+elements:
+- Fe
+magnetic_elements:
+- Fe
+model:
+  edge_tp: fc
+  cutoff: 3.5
+  num_layers: 1
+  num_features: 4
+  lmax_magnetic: 1
+  lmax_position: 1
+  num_radial_basis: 4
+  radial_hidden_dims:
+  - 8
+  readout_hidden_dims:
+  - 8
+data:
+  input_path: train.extxyz
+  processed_dir: graphs
+training:
+  device: cpu
+  epochs: 2
+  batch_size: 4
+  validation_fraction: 0.2
+  output_dir: results

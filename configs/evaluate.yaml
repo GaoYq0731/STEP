@@ -1,0 +1,11 @@
+checkpoint_path: ../results/fc/best_model.pth
+data_dir: ../examples/synthetic/test.extxyz
+output_dir: ../results/fc
+output_filename: parity.png
+device: auto
+batch_size: 64
+num_workers: 0
+project_magnetic_forces: null
+bins: 200
+colormap: viridis
+font_size: 10

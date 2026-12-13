@@ -1,0 +1,63 @@
+elements: [Fe, O]
+magnetic_elements: [Fe]
+
+model:
+  cutoff: 5.0
+  cutoff_polynomial_order: 6
+  num_layers: 3
+  num_features: 64
+  lmax_magnetic: 1
+  lmax_position: 3
+  num_radial_basis: 8
+  radial_hidden_dims: [64]
+  readout_hidden_dims: [64]
+  # same: edge messages use the persistent node representation space.
+  # expanded: edge messages include channels through 2 * lmax_magnetic.
+  message_irreps_mode: same
+  edge_tp: fc  # fc or uvu
+  time_reversal_mode: separate  # separate or shared_radial
+  # These two values are fallbacks for degenerate all-zero-force/no-edge data.
+  # Normal training replaces them with statistics from the training split.
+  avg_num_neighbors: 25.0
+  enforce_time_reversal: true
+  magnetic_moment_padding: 1.1
+  energy_scale: 1.0
+
+data:
+  graph_cutoff: null  # defaults to model.cutoff, may be larger
+  # random: preprocess one dataset, then split it reproducibly during training.
+  # See docs/training.md for explicit train/validation dataset paths.
+  split_mode: random
+  input_path: ../data/structures.extxyz
+  processed_dir: ../processed
+  magnetic_moment_key: magnetic_moment
+  magnetic_force_key: magnetic_force
+  cell_label_kind: virial
+  cell_label_key: virial
+  num_workers: 0
+
+training:
+  output_dir: ../results/example
+  seed: 7
+  validation_fraction: 0.1
+  loss_type: mae
+  # If true, compare only magnetic-force components perpendicular to each moment.
+  project_magnetic_forces: false
+  batch_size: 4
+  epochs: 200
+  learning_rate: 0.001
+  weight_decay: 0.0
+  amsgrad: true
+  scheduler_factor: 0.5
+  scheduler_patience: 20
+  scheduler_min_lr: 1.0e-7
+  ema_decay: 0.99
+  gradient_clip_norm: 15.0
+  energy_weight: 1.0
+  force_weight: 10.0
+  virial_weight: 0.1
+  magnetic_force_weight: 1.0
+  early_stopping_patience: 30
+  allow_tf32: false
+  device: auto
+  resume_from: null
