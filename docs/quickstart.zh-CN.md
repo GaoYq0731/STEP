@@ -57,6 +57,21 @@ python -m pytest -q -s tests/test_jax_backend.py tests/test_jax_md.py
 
 MD 默认读取第一帧，无需能量和力标签。默认固定晶胞、固定磁矩，采用双精度 NVE 积分。有初始动量时会保留，否则按 `--temperature-K` 采样，未指定温度时从静止开始。加 `--ensemble nvt --temperature-K 300 --friction 0.01` 可使用 Langevin 温控，摩擦系数单位为 fs⁻¹。`--spin-rate` 可设置磁矩进动方程 `dM/dt = γ M × F_m` 的有符号系数 γ，单位为 μB/(eV fs)。请根据体系确定系数并检查步长收敛性。详见 [JAX-MD 接口与数值验证](jax-md.md)。
 
+### GPU 与编译缓存
+
+示例配置指定了 CPU。使用支持 CUDA 的 JAX 环境时，给训练、评估或 MD 命令加 `--device cuda`。首次运行会针对输入形状编译。若在同一环境重复运行相同形状的任务，可以在启动程序前设置私有目录来复用编译缓存。
+
+```sh
+python -c 'import jax; print(jax.devices("gpu"))'
+export JAX_COMPILATION_CACHE_DIR="$HOME/.cache/step-jax"
+mkdir -p -m 700 "$JAX_COMPILATION_CACHE_DIR"
+export JAX_ENABLE_COMPILATION_CACHE=true
+```
+
+短任务的编译时间可能超过计算时间。更换模型、精度、批次形状、运行环境或硬件都可能触发重新编译。比较速度时建议同时记录从启动到结束的总时间及预热后的单步耗时。
+
+[单张 RTX 4090 实测](jax-md.md#single-gpu-reference-run)中，16 原子周期铁的双精度 UVU 模型在预热后每步 NVE 快 15.21 倍。计入初始求力和编译，180 步耗时为主分支 13.46 秒、JAX 18.09 秒。独立运行 2,000 步时，16 原子和 128 原子的全程加速比分别为 5.11 倍和 2.51 倍。这里用 ASE 调用主分支的 PyTorch 势作为参照，未计入进程启动、模型加载和写盘时间。
+
 ## LAMMPS 导出
 
 ```sh

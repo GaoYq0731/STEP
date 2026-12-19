@@ -70,6 +70,27 @@ fails on nonfinite values or a component outside
 machine epsilon for the evaluation dtype. The separate `metrics` section
 compares predictions to the dataset labels.
 
+## Running on a GPU
+
+Use an environment with a CUDA-enabled JAX runtime. The example configuration
+selects the CPU, so override its device explicitly. The following commands
+check device visibility and use a private persistent compilation cache.
+
+```sh
+python -c 'import jax; print(jax.devices("gpu"))'
+export JAX_COMPILATION_CACHE_DIR="$HOME/.cache/step-jax"
+mkdir -p -m 700 "$JAX_COMPILATION_CACHE_DIR"
+export JAX_ENABLE_COMPILATION_CACHE=true
+step-potential train --backend jax --device cuda --dtype float64 --config examples/synthetic/config.yaml --output-dir results/jax-gpu
+step-potential evaluate --backend jax --device cuda --verify-torch --model results/jax-gpu/best_model.pth --input examples/synthetic/test.extxyz
+```
+
+Use the same environment variables for `step-potential md --device cuda`.
+The first call compiles the computation for its input shapes. A subsequent
+process can reuse the compiled code on a matching system. A different model,
+precision, batch shape or runtime can trigger new compilations. When timing a
+short simulation, include initialization, compilation and trajectory output.
+
 ## Fixed-cell molecular dynamics
 
 The MD command reads one ASE frame (`--index 0` by default) and requires
@@ -183,3 +204,54 @@ tests at 0.723456789 fs, one periodic and one with a changing neighbor list.
 | UVU weights, float32 | 5.96e-8 |
 | NVE position (Å) | 1.16e-23 |
 | NVE momentum (ASE units) | 5.55e-17 |
+
+### Single-GPU reference run
+
+These are measurements of `jax-md` at `23aa546` and `main` at `bfab62c`
+on one RTX 4090. Both backends used FP64, the same initial weights and
+the same input on the same GPU, in separate processes. The environment
+used Python 3.11.18, PyTorch 2.13.0+cu129, e3nn 0.5.9, JAX 0.10.2,
+e3nn-jax 0.21.0 and JAX-MD 0.2.29. TF32 and JAX GPU memory preallocation
+were disabled.
+
+Each synthetic periodic bcc Fe graph had 58 directed edges per atom at a
+5 Å cutoff. The models had three layers, 64 channels and time reversal
+enabled. The table gives **PyTorch / JAX** milliseconds per step after
+warm-up, taking the median of seven groups. Each group contained ten
+optimizer updates or twenty velocity Verlet steps.
+
+| Model and size | Update (ms) | Speedup | NVE (ms) | Speedup |
+| --- | ---: | ---: | ---: | ---: |
+| FC, 16 atoms | 296.13 / 99.79 | 2.97× | 110.23 / 29.98 | 3.68× |
+| UVU, 16 atoms | 175.87 / 11.40 | 15.42× | 64.60 / 4.25 | 15.21× |
+| UVU, 128 atoms | 194.13 / 45.43 | 4.27× | 70.40 / 15.97 | 4.41× |
+| UVU, 432 atoms | 579.08 / 152.70 | 3.79× | 201.06 / 50.01 | 4.02× |
+
+An update used one preassembled structure, all four loss terms,
+gradient clipping, AMSGrad and EMA. It includes transfers to the GPU
+and synchronization. Validation, checkpoint synchronization and file I/O
+are excluded. The original PyTorch Python training function accepted a
+double model and graph directly. Its CLI only exposed FP32.
+
+The NVE comparison used the original PyTorch potential with ASE
+`VelocityVerlet` and the JAX potential with `run_md`. Both used fixed
+magnetic moments, a 0.5 fs time step, a 0.5 Å skin and host retrieval at
+each step. LAMMPS was outside this comparison. With initial forces and
+compilation included, 180 steps for 16-atom UVU took 13.46 s in PyTorch
+and 18.09 s in JAX. Small systems show the largest steady-state speedups
+in this test and can still take longer in short runs. In separate 2,000-step
+runs spanning 1 ps, the corresponding times were 132.41 s and 25.91 s for
+16 atoms (5.11×) and 144.53 s and 57.59 s for 128 atoms (2.51×).
+These times exclude process startup, model loading and disk output.
+
+Across these four FP64 cases the largest absolute differences were
+approximately 2.13e-14 eV for the initial total energy, 3.15e-19 eV/Å
+for forces and 1.86e-15 for any weight after the first update.
+These results describe the tested inputs. For a new model, check the
+observables with `--verify-torch` and measure the complete workload.
+
+For Langevin NVT we also compared all 91 frames of 128-atom UVU runs
+at 300 K and 0.01 fs⁻¹ friction with fixed moments and with spin
+precession (γ = 1.5 μB/(eV fs)). The reference used PyTorch forces,
+independent BAOAB and rotation code, and the same random draws. Maximum
+position and moment differences were 1.78e-15 Å and 2.13e-14 μB.
