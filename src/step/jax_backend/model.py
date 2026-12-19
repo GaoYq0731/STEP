@@ -178,13 +178,15 @@ class _Layer:
             p[self.prefix + "center_environment_product.weight"],
         )
         gate_input = linear("to_gate", coupled)
-        # Sorted gate scalars are [scalar channels, gates for l=1, l=2, ...].
-        scalars, *gates = jnp.split(gate_input[0], len(x), axis=1)
-        gated = [jax.nn.silu(scalars) * self.scalar_norm]
-        gated.extend(
-            tensor * (jax.nn.sigmoid(gate) * self.gate_norm)
-            for gate, tensor in zip(gates, gate_input[1:])
-        )
+        # Slice the scalar channels and each l>0 gate independently. The VJP of
+        # jnp.split concatenates their gradients, which XLA on CUDA can fuse
+        # incorrectly with the reduction over the 2*l+1 components.
+        scalars = gate_input[0]
+        width = scalars.shape[1] // len(x)
+        gated = [jax.nn.silu(scalars[:, :width]) * self.scalar_norm]
+        for ell, tensor in enumerate(gate_input[1:], 1):
+            gate = scalars[:, ell * width : (ell + 1) * width]
+            gated.append(tensor * (jax.nn.sigmoid(gate) * self.gate_norm))
         return [a + b for a, b in zip(linear("output_linear", gated), linear("skip", x))]
 
 

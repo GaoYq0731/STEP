@@ -18,6 +18,7 @@ from step.training import predictions_with_derivatives, save_checkpoint
 
 pytest.importorskip("jax_md")
 
+from step.jax_backend import md  # noqa: E402
 from step.jax_backend.md import run_md  # noqa: E402
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "synthetic"
@@ -110,7 +111,7 @@ def test_velocity_verlet_matches_ase_and_torch(system, periodic):
     print("trajectory max abs", errors)
 
 
-def test_langevin_spin_and_round_trip(tmp_path, system):
+def test_langevin_spin_and_round_trip(tmp_path, system, monkeypatch):
     model, config, atoms = system
     model_path = tmp_path / "model.pth"
     save_checkpoint(model_path, model, config, 1, 0.0)
@@ -140,6 +141,26 @@ def test_langevin_spin_and_round_trip(tmp_path, system):
         "--seed",
         "27",
     ]
+
+    def values(frame):
+        return {
+            **{
+                key: frame.get_array(key)
+                for key in ("positions", "momenta", "magnetic_moment", "magnetic_force")
+            },
+            "forces": frame.get_forces(),
+            "virial": frame.info["virial"].copy(),
+            "energy": frame.get_potential_energy(),
+        }
+
+    before_write = []
+    write_frame = md._write_frame
+
+    def record(handle, frame):
+        before_write.append(values(frame))
+        write_frame(handle, frame)
+
+    monkeypatch.setattr(md, "_write_frame", record)
     main(args)
     saved = ase.io.read(output, index=":")
     assert [a.info["step"] for a in saved] == [0, 3, 5]
@@ -157,12 +178,12 @@ def test_langevin_spin_and_round_trip(tmp_path, system):
             seed=27,
         )
     )
-    for frame, ref in zip(saved, expected, strict=True):
-        for key in ("positions", "momenta", "magnetic_moment", "magnetic_force"):
-            np.testing.assert_array_equal(frame.arrays[key], ref.arrays[key])
-        np.testing.assert_array_equal(frame.get_forces(), ref.get_forces())
-        np.testing.assert_array_equal(frame.info["virial"], ref.info["virial"])
-        np.testing.assert_array_equal(frame.get_potential_energy(), ref.get_potential_energy())
+    for frame, original, ref in zip(saved, before_write, expected, strict=True):
+        # Serialization must be lossless. Independent GPU reductions may round differently.
+        replay = values(ref)
+        for key, actual in values(frame).items():
+            np.testing.assert_array_equal(actual, original[key], err_msg=key)
+            np.testing.assert_allclose(actual, replay[key], rtol=5e-15, atol=5e-15, err_msg=key)
     start, end = [a.arrays["magnetic_moment"] for a in (saved[0], saved[-1])]
     assert np.abs(end - start).max() > 1e-8
     np.testing.assert_array_equal(start[1], end[1])

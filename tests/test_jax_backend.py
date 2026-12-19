@@ -253,3 +253,76 @@ def test_default_model_float64():
     pred = predictions_with_derivatives(reference, graph, create_graph=False)
     model, p = JAXModel.from_torch(reference)
     print("prediction max abs", _compare(jax.jit(model.predict)(p, as_jax(graph)), pred))
+
+
+def test_uvu_periodic_float64_update():
+    """Exercise all 64 channels and the 128-site gate used by the GPU training JIT."""
+    from copy import deepcopy
+
+    from ase.build import bulk
+    from ase.neighborlist import neighbor_list
+
+    from step.jax_backend.training import JAXRunner
+    from step.training import ExponentialMovingAverage
+
+    rng = np.random.default_rng(108)
+    atoms = bulk("Fe", "bcc", a=2.86, cubic=True).repeat((4, 4, 4))
+    atoms.positions += rng.normal(0, 0.008, atoms.positions.shape)
+    dst, src, images = neighbor_list("ijS", atoms, 5.0)
+    n = len(atoms)
+    graph = dict(
+        numbers=torch.zeros(n, dtype=torch.long),
+        pos=torch.from_numpy(atoms.positions),
+        cell=torch.from_numpy(atoms.cell.array),
+        edge_index=torch.from_numpy(np.stack((dst, src))).long(),
+        shifts=torch.from_numpy(images @ atoms.cell.array),
+        magmoms=torch.from_numpy(rng.normal(0, 1.1, (n, 3))),
+        energy=torch.tensor(-0.2 * n, dtype=torch.float64),
+        forces=torch.from_numpy(rng.normal(size=(n, 3))),
+        magnetic_forces=torch.from_numpy(rng.normal(size=(n, 3))),
+        virial=torch.from_numpy(rng.normal(size=(3, 3))),
+    )
+    batch = collate_graphs([graph])
+    settings = dict(DEFAULT_CONFIG["training"], device="auto")
+    torch.manual_seed(708)
+    dtype = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(torch.float64)
+        reference = STEPModel(
+            1, [0], edge_tp="uvu", avg_num_neighbors=len(dst) / n, magnetic_moment_reference=3.8
+        )
+    finally:
+        torch.set_default_dtype(dtype)
+    model = deepcopy(reference)
+    optimizer = torch.optim.Adam(reference.parameters(), amsgrad=True)
+    opt = torch.optim.Adam(model.parameters(), amsgrad=True)
+    ema = ExponentialMovingAverage(model, settings["ema_decay"])
+    runner = JAXRunner(model, opt, ema, settings)
+    pred = predictions_with_derivatives(reference, batch, create_graph=True)
+    target = compute_losses(pred, batch, settings, settings["loss_type"], [0], False)
+    loss = target["total"].item()
+    target["total"].backward()
+    del pred, target
+    torch.nn.utils.clip_grad_norm_(reference.parameters(), settings["gradient_clip_norm"])
+    optimizer.step()
+    actual = runner.epoch([batch], True, None)
+    assert actual["total"] == pytest.approx(loss, abs=5e-15, rel=5e-15)
+    print(
+        "periodic UVU weight max abs",
+        max(
+            (p.detach() - r.detach()).abs().max().item()
+            for p, r in zip(model.parameters(), reference.parameters(), strict=True)
+        ),
+    )
+    for (name, p), ref in zip(model.named_parameters(), reference.parameters(), strict=True):
+        # Adam magnifies gradient discrepancies near its denominator epsilon.
+        torch.testing.assert_close(
+            p, ref, rtol=5e-15, atol=5e-15, msg=lambda reason: f"{name}\n{reason}"
+        )
+        torch.testing.assert_close(
+            opt.state[p],
+            optimizer.state[ref],
+            rtol=5e-15,
+            atol=5e-15,
+            msg=lambda reason: f"{name}\n{reason}",
+        )
