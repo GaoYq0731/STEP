@@ -107,18 +107,40 @@ def _channel_product(x, y, w, cg, ell):
     return jnp.einsum("nwij,ijk->nwk", xy, cg)
 
 
+def _embedding_product(x, scalar, w, direction, cg, ell):
+    """First layer only. Channel weights and moment harmonics are separable.
+
+    For both orientations use the same per-atom channel matrix. The sign of
+    the magnetic harmonic carries the entire dependence on time reversal.
+    """
+    n = len(scalar)
+    if len(x) != n:
+        sign = (-1) ** (direction.shape[2] // 2)
+        direction = jnp.concatenate((direction, sign * direction))
+    if ell == 0:
+        # Keep the scalar reduction order (particularly sensitive in FP32).
+        y = scalar if len(x) == n else jnp.concatenate((scalar, scalar))
+        return _channel_product(x, y * direction, w, cg, ell)
+    channels = jnp.einsum("uvw,nv->nuw", w, scalar[..., 0])
+    angular = _angular_product(x, direction, cg, ell)[:, :, 0]
+    grouped = angular.reshape(-1, n, x.shape[1], 2 * ell + 1)
+    return jnp.einsum("nuw,anuk->anwk", channels, grouped).reshape(len(x), w.shape[2], -1)
+
+
 def _tensor_product(module):
     paths = list(_couplings(module))
     shapes = [(mul, ir.dim) for mul, ir in module.irreps_out]
     shared = module.shared_weights
 
-    def apply(left, right, weights):
+    def apply(left, right, weights, basis=None):
         n = len(left[0])
         out = [None] * len(shapes)
         for ins, part, cg, ell in paths:
             x, y = left[ins.i_in1], right[ins.i_in2]
             w = weights[..., part].reshape((*weights.shape[:-1], *ins.path_shape))
-            if shared:
+            if basis is not None:
+                value = _embedding_product(x, y, w, basis[ins.i_in2], cg, ell)
+            elif shared:
                 value = _channel_product(x, y, w, cg, ell)
             else:
                 xy = _angular_product(x, y, cg, ell)
@@ -223,7 +245,7 @@ class _Layer:
         messages = self.edge([v[src] for v in transformed], harmonics, weights)
         return [jax.ops.segment_sum(m, dst, len(x[0])) for m in messages]
 
-    def update(self, p, x, env):
+    def update(self, p, x, env, basis):
         def linear(name, features):
             return self.linear[name](features, p[self.prefix + name + ".weight"])
 
@@ -234,10 +256,14 @@ class _Layer:
                 else jnp.zeros((len(x[0]), mul, dim), x[0].dtype)
                 for inputs, mul, dim in self.fc_groups
             ]
+        # In the embedding every magnetic irrep shares the same scalar factor.
+        # Apply its channel map before multiplying by the irrep's harmonic.
+        center = x if basis is None else [x[0][: len(basis[0])]] * len(x)
         coupled = self.center(
             linear("linear_environment", env),
-            linear("linear_center", x),
+            linear("linear_center", center),
             p[self.prefix + "center_environment_product.weight"],
+            basis,
         )
         gate_input = linear("to_gate", coupled)
         # Slice the scalar channels and each l>0 gate independently. The VJP of
@@ -251,7 +277,7 @@ class _Layer:
             gated.append(tensor * (jax.nn.sigmoid(gate) * self.gate_norm))
         return [a + b for a, b in zip(linear("output_linear", gated), linear("skip", x))]
 
-    def update_pair(self, p, positive, negative, edges, angular, weights):
+    def update_pair(self, p, positive, negative, edges, angular, weights, basis):
         env = self.environment(p, positive, edges, angular, weights)
         if self.reversal_signs is not None:
             reverse = [sign * v for sign, v in zip(self.reversal_signs, env)]
@@ -264,7 +290,7 @@ class _Layer:
             return [jnp.concatenate((u, v)) for u, v in zip(a, b)]
 
         n = len(positive[0])
-        out = self.update(p, join(positive, negative), join(env, reverse))
+        out = self.update(p, join(positive, negative), join(env, reverse), basis)
         return [v[:n] for v in out], [v[n:] for v in out]
 
 
@@ -315,9 +341,8 @@ class JAXModel:
         species = p["embedding.species_embedding.weight"][numbers]
         scalar = species * _mlp(p, "embedding.magnitude_mlp", magnitude, 1)
         angular = _harmonics(m, self.lmax_magnetic)
-        return [scalar[..., None]] + [
-            scalar[..., None] * (y * mask[..., None]) for y in angular[1:]
-        ]
+        basis = [angular[0]] + [y * mask[..., None] for y in angular[1:]]
+        return [scalar[..., None] * y for y in basis], basis
 
     def __call__(self, params, graph):
         """Return (N, 1) atomic energies on a directed STEP graph."""
@@ -346,7 +371,7 @@ class JAXModel:
             - k * (k + 1) / 2 * x ** (k + 2)
         ) * (length < self.cutoff)
         prefactor = math.sqrt(2.0 / self.cutoff) / (length + 1e-9)
-        positive = self._embedding(params, numbers, graph["magmoms"])
+        positive, basis = self._embedding(params, numbers, graph["magmoms"])
         if self.reversal:
             # Y_l(-m) = (-1)^l Y_l(m). Both orientations share the radial graph.
             negative = [(-1) ** ell * y for ell, y in enumerate(positive)]
@@ -355,13 +380,14 @@ class JAXModel:
             weights = layer.weights(params, x, prefactor, envelope)
             if self.reversal:
                 positive, negative = layer.update_pair(
-                    params, positive, negative, edges, angular, weights
+                    params, positive, negative, edges, angular, weights, basis
                 )
                 values = (positive[0] + negative[0]) * 0.5
             else:
                 env = layer.environment(params, positive, edges, angular, weights)
-                positive = layer.update(params, positive, env)
+                positive = layer.update(params, positive, env, basis)
                 values = positive[0]
+            basis = None
             scalars.append(values[..., 0])
         learned = sum(
             _mlp(params, f"readouts.{i}", features, self.readout_hidden)

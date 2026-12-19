@@ -80,7 +80,6 @@ def _training_step(model, unpack, settings, group, decay):
         metrics = losses(model, unpack(flat), batch, settings)
         return metrics["total"], metrics
 
-    @jax.jit
     def step(state, batch, lr):
         flat, shadow, first, second, peak, count = state
         (_, metrics), grad = jax.value_and_grad(objective, has_aux=True)(flat, batch)
@@ -109,7 +108,9 @@ def _training_step(model, unpack, settings, group, decay):
         shadow = (1 - decay) * flat + jax.lax.optimization_barrier(decay * shadow)
         return (flat, shadow, first, second, peak, count), metrics
 
-    return step
+    # Each step replaces its entire state. Reuse those device buffers for
+    # the updated parameters, EMA and Adam slots.
+    return jax.jit(step, donate_argnums=(0,))
 
 
 class JAXRunner:
