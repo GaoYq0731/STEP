@@ -8,6 +8,45 @@ import jax.numpy as jnp
 import numpy as np
 
 
+def edge_pairs(dst, src, shifts, nodes, capacity):
+    """Pair directed bonds only if both endpoints and image shifts match.
+
+    Self images and ambiguous image orderings can use the general kernel.
+    A missing or unmatched reverse edge must never be inferred.
+    """
+    if not len(dst) or len(dst) % 2:
+        return None
+    left, right = np.flatnonzero(dst < src), np.flatnonzero(dst > src)
+    if len(left) != len(right) or len(left) * 2 != len(dst):
+        return None
+    a = dst[left] * np.int64(nodes) + src[left]
+    b = src[right] * np.int64(nodes) + dst[right]
+    i, j = np.argsort(a, kind="stable"), np.argsort(b, kind="stable")
+    if not np.array_equal(a[i], b[j]):
+        return None
+    left, right = left[i], right[j]
+    if not np.array_equal(shifts[left], -shifts[right]):
+        return None
+    half = (capacity + 1) // 2
+    # Keep masked edges distributed across atoms, too.
+    order = np.tile(np.arange(half, dtype=np.int32) + len(left), (2, 1))
+    order[0, : len(left)], order[1, : len(right)] = left, right
+    return order
+
+
+def dense_rows(dst, nodes, capacity):
+    """Use one row per receiver if all real edges fit the current bucket."""
+    width = (capacity + nodes - 1) // nodes
+    counts = np.bincount(dst, minlength=nodes)
+    if capacity < nodes or counts.max() > width:
+        return None
+    cols = np.arange(width)
+    slots = (counts.cumsum() - counts)[:, None] + cols
+    slots[cols >= counts[:, None]] = len(dst)
+    order = np.append(np.argsort(dst, kind="stable"), -1).astype(np.int32)
+    return order[slots]
+
+
 def _edge_blocks(dst, nodes):
     """Group arbitrary directed edges into fixed-size blocks, one owner per block.
 
@@ -32,19 +71,25 @@ def _fc_reduce(angular, radial, kernel, dst, nodes, paths):
 
     For angular features A, radial activations H (including a bias column),
     and projection P, sum_e A_e (H_e P) = (sum_e A_e H_e) P. Perform the
-    first contraction within each block and sum partial outputs by atom.
+    first contraction once per atom or sum partial contractions by atom
+    when arbitrary degrees require multiple blocks per receiver.
     """
-    rows = _edge_blocks(dst, nodes)
-    take = jnp.maximum(rows, 0)
-    owner = dst[take[:, 0]]
-    features = jnp.where(rows[:, :, None] >= 0, radial[take], 0)
-    moments = jnp.einsum("bes,ber->bsr", angular[take], features)
+    if dst.ndim == 2:
+        # Edges are in contiguous rows. Masked radial weights are exactly zero.
+        a = angular.reshape(*dst.shape, -1)
+        h = radial.reshape(*dst.shape, -1)
+        moments = jnp.einsum("bes,ber->bsr", a, h)
+    else:
+        rows = _edge_blocks(dst, nodes)
+        take = jnp.maximum(rows, 0)
+        features = jnp.where(rows[:, :, None] >= 0, radial[take], 0)
+        partial = jnp.einsum("bes,ber->bsr", angular[take], features)
+        moments = jax.ops.segment_sum(partial, dst[take[:, 0]], nodes)
     result = []
     for region, part, dim, u, w in paths:
         projection = kernel[part].reshape(u, w, kernel.shape[1])
-        block = moments[:, region].reshape(len(rows), dim, u, kernel.shape[1])
-        mixed = jnp.einsum("bkur,uwr->bwk", block, projection)
-        result.append(jax.ops.segment_sum(mixed, owner, nodes))
+        block = moments[:, region].reshape(nodes, dim, u, kernel.shape[1])
+        result.append(jnp.einsum("bkur,uwr->bwk", block, projection))
     return result
 
 
@@ -93,16 +138,21 @@ def edge_convolution(tp, couplings, device, *, fc):
 
     def convolve(x, harmonics, weights, src, dst):
         n = len(x[0])
+        src = src.ravel()
         if not len(src):
             return [jnp.zeros((n, w, dim), x[0].dtype) for _, _, dim, _, w in paths]
         # Only nodes need a layout change. Keep channels contiguous for CUDA.
         nodes = jnp.concatenate([v.swapaxes(1, 2).reshape(n, -1) for v in x], axis=1)
         angles = jnp.concatenate([v[:, 0] for v in harmonics[:n_harmonics]], axis=1)
+        weight_index = None
+        # For reciprocal pairs, both halves read the same radial weights.
+        if not fc and 2 * len(weights) == len(src):
+            weight_index = jnp.tile(jnp.arange(len(weights), dtype=jnp.int32), 2)
         (out,) = cuex.segmented_polynomial(
             poly,
             [nodes, angles] if fc else [weights, nodes, angles],
             [jax.ShapeDtypeStruct((len(src) if fc else n, poly.outputs[0].size), nodes.dtype)],
-            indices=[src, None, None] if fc else [None, src, None, dst],
+            indices=[src, None, None] if fc else [weight_index, src, None, dst],
             method=method,
         )
         if fc:

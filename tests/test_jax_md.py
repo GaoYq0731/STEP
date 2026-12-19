@@ -70,8 +70,19 @@ def _reference(model, atoms):
     }
 
 
-@pytest.mark.parametrize("periodic", [True, False])
-def test_velocity_verlet_matches_ase_and_torch(system, periodic):
+@pytest.mark.parametrize(
+    "system,periodic,tp_backend",
+    [
+        ("fc", True, "native"),
+        ("fc", False, "native"),
+        ("fc", False, "cueq"),
+        ("uvu", False, "cueq"),
+    ],
+    indirect=["system"],
+)
+def test_velocity_verlet_matches_ase_and_torch(system, periodic, tp_backend):
+    if tp_backend == "cueq":
+        pytest.importorskip("cuequivariance_jax")
     model, config, atoms = system
     if not periodic:
         # Initially no interactions. Atoms enter the cutoff during the run.
@@ -92,7 +103,8 @@ def test_velocity_verlet_matches_ase_and_torch(system, periodic):
     dynamics = VelocityVerlet(atoms, timestep=dt_fs * units.fs)
     errors = {}
     seen_force = False
-    for step, frame in enumerate(run_md(model, config, atoms, steps=20, dt_fs=dt_fs, skin=0.07)):
+    frames = run_md(model, config, atoms, steps=20, dt_fs=dt_fs, skin=0.07, tp_backend=tp_backend)
+    for step, frame in enumerate(frames):
         if step:
             dynamics.step()
         forces = atoms.get_forces()

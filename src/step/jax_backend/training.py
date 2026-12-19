@@ -49,6 +49,10 @@ def _batch(batch, model, device):
         shifts=pad(batch["shifts"], (0, 0, 0, e - m)),
         edge_mask=torch.arange(e) < m,
     )
+    layout = model.edge_layout(
+        edges.detach().cpu().numpy(), batch["shifts"].detach().cpu().numpy(), a, e
+    )
+    inputs.update({k: torch.from_numpy(v) for k, v in layout.items() if v is not None})
     return as_jax(inputs, device)
 
 

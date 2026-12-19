@@ -53,12 +53,15 @@ def make_energy_fn(model, params, numbers, moments, displacement_fn):
     def energy(position, magmoms=moments, *, neighbor=None, weights=params, **kwargs):
         if magmoms is None or position.shape != (n, 3) or magmoms.shape != (n, 3):
             raise ValueError("Position and moment arrays must have shape (N, 3)")
-        if neighbor is None:
-            i, j = np.triu_indices(n, k=1)
-            edges = jnp.asarray(np.stack((np.r_[i, j], np.r_[j, i])))
-        elif neighbor.format == partition.Dense:
-            dst = jnp.broadcast_to(jnp.arange(n)[:, None], neighbor.idx.shape)
-            edges = jnp.stack((dst.ravel(), neighbor.idx.ravel()))
+        if neighbor is None or neighbor.format == partition.Dense:
+            # All-pairs and dense neighbor lists have one row per receiver.
+            dst = jnp.arange(n)[:, None]
+            if neighbor is None:
+                cols = jnp.arange(n - 1)
+                src = cols + (cols >= dst)
+            else:
+                src = neighbor.idx
+            edges = jnp.stack((jnp.broadcast_to(dst, src.shape).ravel(), src.ravel()))
         elif neighbor.format == partition.OrderedSparse:
             edges = jnp.concatenate((neighbor.idx, neighbor.idx[::-1]), axis=1)
         elif neighbor.format == partition.Sparse:
@@ -74,6 +77,8 @@ def make_energy_fn(model, params, numbers, moments, displacement_fn):
             position[src], position[dst]
         )
         graph = dict(numbers=numbers, magmoms=magmoms, edge_index=edges, edge_mask=valid)
+        if model.cueq_edge_tp == "fc" and (neighbor is None or neighbor.format == partition.Dense):
+            graph["fc_rows"] = jnp.arange(edges.shape[1], dtype=jnp.int32).reshape(n, -1)
         total = model.atomic_from_vectors(weights, graph, vectors).sum()
         if neighbor is not None:
             # Do not silently integrate forces from a truncated neighbor list.
@@ -83,7 +88,7 @@ def make_energy_fn(model, params, numbers, moments, displacement_fn):
     return energy
 
 
-def _neighbors(atoms, position, radius, device, capacity=0):
+def _neighbors(atoms, position, radius, device, model, capacity=0):
     # A minimum-image displacement would discard valid edges in small cells.
     # Use unwrapped coordinates and keep every directed image inside the skin.
     atoms.positions[:] = np.asarray(position)
@@ -101,6 +106,8 @@ def _neighbors(atoms, position, radius, device, capacity=0):
         shifts=np.pad(images @ atoms.cell.array, ((0, capacity - n), (0, 0))),
         edge_mask=np.arange(capacity) < n,
     )
+    # Keep a None entry on fallback so a rebuild replaces any previous layout.
+    graph.update(model.edge_layout((dst, src), images, len(atoms), capacity))
     return jax.device_put(graph, device)
 
 
@@ -272,7 +279,7 @@ def run_md(
     )
     radius = model.cutoff + skin
     origin = position
-    graph.update(_neighbors(atoms, position, radius, device))
+    graph.update(_neighbors(atoms, position, radius, device, model))
     pred = predict(params, graph, position, mag)
     key, thermal_key = jax.random.split(jax.device_put(jax.random.PRNGKey(seed), device))
     args = (position, momentum, pred["forces"], masses)
@@ -288,7 +295,8 @@ def run_md(
         state = drift(state)
         if bool(_rebuild(state.position, origin, skin)):
             origin = state.position
-            graph.update(_neighbors(atoms, origin, radius, device, graph["edge_index"].shape[1]))
+            capacity = graph["edge_index"].shape[1]
+            graph.update(_neighbors(atoms, origin, radius, device, model, capacity))
         pred = predict(params, graph, state.position, mag)
         state = finish(state, pred["forces"])
         if spin_rate:

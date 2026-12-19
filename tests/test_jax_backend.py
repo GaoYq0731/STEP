@@ -354,6 +354,59 @@ def test_uvu_periodic_float64_update(tp_backend):
         )
 
 
+@pytest.mark.parametrize("variant", ["fc", "uvu"])
+def test_cueq_packed_batch_and_fallback(variant):
+    """Mixed labels, two periodic structures, then a nonreciprocal high-degree site."""
+    pytest.importorskip("cuequivariance_jax")
+    from step.jax_backend.training import _batch
+
+    torch.manual_seed(76)
+    reference = _model(variant, False, True, 1)
+    model, p = JAXModel.from_torch(reference, tp_backend="cueq")
+    device = jax.devices()[0]
+    settings = dict(DEFAULT_CONFIG["training"], loss_type="mse", project_magnetic_forces=True)
+    layout = "fc_rows" if variant == "fc" else "edge_pairs"
+    first, second = _graph(), _graph(False)
+    for regular in (True, False):
+        if not regular:
+            # One extra directed edge overflows a width-two row and has no reverse.
+            first["edge_index"] = torch.cat((first["edge_index"], torch.tensor([[0], [2]])), 1)
+            first["shifts"] = torch.cat(
+                (first["shifts"], first["shifts"].new_tensor([[0.0, -3.2, 0.0]]))
+            )
+        batch = collate_graphs([first, second])
+        order = torch.randperm(batch["edge_index"].shape[1])
+        batch["edge_index"] = batch["edge_index"][:, order]
+        batch["shifts"] = batch["shifts"][order]
+        graph = _batch(batch, model, device)
+        assert (graph.get(layout) is not None) == regular
+        pred = predictions_with_derivatives(reference, batch, create_graph=True)
+        actual = jax.jit(model.predict)(p, graph)
+        for key in ("atomic_energy", "forces", "magnetic_forces"):
+            actual[key] = actual[key][:6]
+        _compare(actual, pred)
+        reference.zero_grad()
+        compute_losses(pred, batch, settings, "mse", [0], True)["total"].backward()
+        grads = jax.jit(jax.grad(lambda w: losses(model, w, graph, settings)["total"]))(p)
+        _compare(grads, {k: v.grad for k, v in reference.named_parameters()})
+
+
+def test_cueq_edge_layouts():
+    from step.jax_backend.cueq import dense_rows, edge_pairs
+
+    # Empty receivers and padding leave the order of each real row unchanged.
+    dst = np.array([3, 0, 3, 1])
+    rows = dense_rows(dst, 4, 7)
+    np.testing.assert_array_equal(rows, [[1, -1], [3, -1], [-1, -1], [0, 2]])
+    assert dense_rows(dst, 4, 4) is None
+    # Reciprocal atom indices alone do not guarantee reciprocal image shifts.
+    dst, src = np.array([0, 1]), np.array([1, 0])
+    shifts = np.array([[1, 0, 0], [-1, 0, 0]])
+    np.testing.assert_array_equal(edge_pairs(dst, src, shifts, 3, 3), [[0, 2], [1, 2]])
+    shifts[1, 0] = 1
+    assert edge_pairs(dst, src, shifts, 3, 3) is None
+
+
 def test_cueq_fc_edge_blocks():
     """Unsorted edges, empty receivers and degrees exceeding a block."""
     from step.jax_backend.cueq import _edge_blocks

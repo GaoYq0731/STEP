@@ -303,6 +303,7 @@ class JAXModel:
         if model.energy_scale.element_size() == 8:
             jax.config.update("jax_enable_x64", True)
         self.layers = [_Layer(layer, i, tp_backend, device) for i, layer in enumerate(model.layers)]
+        self.cueq_edge_tp = model.edge_tp if tp_backend == "cueq" else None
         self.cutoff = model.cutoff
         self.order = model.cutoff_polynomial_order
         self.lmax_position = model.lmax_position
@@ -331,6 +332,16 @@ class JAXModel:
         )
         return potential, params
 
+    def edge_layout(self, edges, shifts, nodes, capacity):
+        """Plan the cuEquivariance layout on the host when building a graph."""
+        if self.cueq_edge_tp is None:
+            return {}
+        from .cueq import dense_rows, edge_pairs
+
+        if self.cueq_edge_tp == "fc":
+            return {"fc_rows": dense_rows(edges[0], nodes, capacity)}
+        return {"edge_pairs": edge_pairs(*edges, shifts, nodes, capacity)}
+
     def magnetic_mask(self, numbers):
         return jnp.isin(numbers, jnp.asarray(self.magnetic_types, dtype=numbers.dtype))
 
@@ -354,15 +365,35 @@ class JAXModel:
     def atomic_from_vectors(self, params, graph, vec):
         """Evaluate using externally computed source-minus-destination vectors."""
         numbers, edges = graph["numbers"], graph["edge_index"]
-        if "edge_mask" in graph:
+        mask = graph.get("edge_mask")
+        rows = graph.get("fc_rows")
+        if rows is not None:
+            # Pack vectors and indices once so every FC layer can use batched
+            # matrix products without reordering large intermediate arrays.
+            take = jnp.maximum(rows, 0)
+            edges = edges[:, take]
+            vec = vec[take.ravel()]
+            valid = rows.ravel() >= 0
+            mask = valid if mask is None else valid & mask[take.ravel()]
+        pairs = graph.get("edge_pairs")
+        if pairs is not None:
+            # Both directions contribute to the sum. They share a distance
+            # and their harmonics differ only by (-1)**ell.
+            edges = edges[:, pairs.ravel()]
+            vec = vec[pairs[0]]
+            if mask is not None:
+                mask = mask[pairs[0]]
+        if mask is not None:
             # The dummy direction has nonzero norm and exactly zero cutoff.
             dummy = jnp.array([self.cutoff, 0.0, 0.0], dtype=vec.dtype)
-            vec = jnp.where(graph["edge_mask"][:, None], vec, dummy)
+            vec = jnp.where(mask[:, None], vec, dummy)
         # torch.norm chooses a zero subgradient at coinciding sites.
         squared = jnp.sum(vec**2, axis=-1, keepdims=True)
         length = jnp.where(squared == 0, 0, jnp.sqrt(jnp.where(squared == 0, 1, squared)))
         directions = vec / jnp.maximum(length, 1e-12)
         angular = _harmonics(directions, self.lmax_position)
+        if pairs is not None:
+            angular = [jnp.concatenate((y, (-1) ** ell * y)) for ell, y in enumerate(angular)]
         x, k = length / self.cutoff, self.order
         envelope = (
             1.0
