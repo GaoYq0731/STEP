@@ -291,14 +291,23 @@ class JAXModel:
         batch = graph["batch"]
         count = graph["energy"].shape[0]
         strain = jnp.zeros((count, 3, 3), dtype=graph["pos"].dtype)
-        edge_batch = batch[graph["edge_index"][0]]
 
         def energy(pos, magmoms, deformation):
-            positions = pos + jnp.einsum("ni,nij->nj", pos, deformation[batch])
             shifts = graph["shifts"]
-            shifts = shifts + jnp.einsum("ni,nij->nj", shifts, deformation[edge_batch])
+            if count == 1:
+                # All images share one strain. Differentiate two matrix
+                # products without scattering every edge into the same 3x3 cell.
+                positions = pos + pos @ deformation[0]
+                shifts = shifts + shifts @ deformation[0]
+            else:
+                edge_batch = batch[graph["edge_index"][0]]
+                positions = pos + jnp.einsum("ni,nij->nj", pos, deformation[batch])
+                shifts = shifts + jnp.einsum("ni,nij->nj", shifts, deformation[edge_batch])
             atomic = self(params, dict(graph, pos=positions, magmoms=magmoms, shifts=shifts))
-            totals = jax.ops.segment_sum(atomic[:, 0], batch, count)
+            if count == 1:
+                totals = jnp.sum(atomic, axis=0)
+            else:
+                totals = jax.ops.segment_sum(atomic[:, 0], batch, count)
             return totals.sum(), (atomic, totals)
 
         (_, (atomic, totals)), (dr, dm, ds) = jax.value_and_grad(energy, (0, 1, 2), has_aux=True)(

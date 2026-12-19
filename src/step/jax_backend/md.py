@@ -78,8 +78,11 @@ def _neighbors(atoms, position, radius, device, capacity=0):
     # neighbors enter the skin, never truncate a real edge.
     if n > capacity or not capacity:
         capacity = n + max(1, n // 8)
+    edge_index = np.pad(np.stack([dst, src]), ((0, 0), (0, capacity - n)))
+    # Avoid concentrating the masked scatter updates on a single atom.
+    edge_index[:, n:] = np.arange(capacity - n) % len(atoms)
     graph = dict(
-        edge_index=np.pad(np.stack([dst, src]), ((0, 0), (0, capacity - n))),
+        edge_index=edge_index,
         shifts=np.pad(images @ atoms.cell.array, ((0, capacity - n), (0, 0))),
         edge_mask=np.arange(capacity) < n,
     )

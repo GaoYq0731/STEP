@@ -40,9 +40,12 @@ def _batch(batch, model, device):
     ):
         x = batch[key]
         inputs[key] = pad(x, (0, 0) * (x.ndim - 1) + (0, a - n))
+    # Masked messages are zero, but their scatter updates still run. Spread
+    # them over the atoms so a large padded batch doesn't serialize on atom 0.
+    padding = torch.arange(e - m, dtype=edges.dtype, device=edges.device) % n
     inputs.update(
         atom_mask=torch.arange(a) < n,
-        edge_index=pad(edges, (0, e - m)),
+        edge_index=torch.cat((edges, padding.expand(2, -1)), dim=1),
         shifts=pad(batch["shifts"], (0, 0, 0, e - m)),
         edge_mask=torch.arange(e) < m,
     )
