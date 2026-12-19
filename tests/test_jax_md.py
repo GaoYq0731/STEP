@@ -207,6 +207,35 @@ def test_md_rejects_invalid_input(system):
         next(run_md(model, config, atoms, steps=1))
 
 
+def test_jax_smd_checkpoint(system, tmp_path):
+    import jax
+    from jax_md import partition, space
+
+    from step.jax_smd import load_potential
+
+    model, config, atoms = system
+    path = tmp_path / "model.pth"
+    save_checkpoint(path, model, config, 1, 0.0)
+    atoms.cell = np.eye(3) * 10
+    atoms.positions[0, 0] += 10.0
+    displacement, _ = space.periodic(10.0)
+    potential = jax.jit(load_potential(path, atoms.get_chemical_symbols(), displacement))
+    for use_list in (False, True):
+        moments = atoms.arrays["magnetic_moment"]
+        neighbors = None
+        if use_list:
+            atoms.positions[1, 1] += 0.17
+            moments[0] = [1.2, -0.5, 0.3]
+            lists = partition.neighbor_list(displacement, 10.0, model.cutoff, 0.3)
+            neighbors = lists.allocate(jax.device_put(atoms.positions))
+        value, forces, magnetic = potential(atoms.positions, moments, neighbor=neighbors)
+        expected = _reference(model, atoms)
+        assert value.shape == () and value.dtype == np.float64
+        np.testing.assert_allclose(value, expected["energy"][0], rtol=5e-15, atol=5e-15)
+        np.testing.assert_allclose(forces, expected["forces"], rtol=5e-15, atol=5e-15)
+        np.testing.assert_allclose(magnetic, expected["magnetic_forces"], rtol=5e-15, atol=5e-15)
+
+
 @pytest.mark.parametrize("layout", ["Dense", "Sparse", "OrderedSparse", None])
 def test_native_energy_and_neighbor_lists(system, layout):
     import jax

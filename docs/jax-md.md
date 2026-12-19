@@ -22,6 +22,29 @@ The example checks the implementation. Use a trained, validated potential for
 material simulations. For UVU, add `--edge-tp uvu` and choose another run
 directory. `python -m step` accepts the same arguments.
 
+## JAX-SMD interface
+
+Load the STEP v3 checkpoint once. The caller advances positions and moments.
+For the periodic 10 Å Fe₂ example above, both inputs have shape `(N, 3)`.
+
+```python
+import ase.io
+from jax_md import space
+from step.jax_smd import load_potential
+
+atoms = ase.io.read("examples/synthetic/test.extxyz", index=0)
+displacement, _ = space.periodic(10.0)
+potential = load_potential("results/jax/best_model.pth", atoms.get_chemical_symbols(), displacement)
+energy, forces, magnetic_forces = potential(atoms.positions, atoms.arrays["magnetic_moment"])
+```
+
+The function evaluates in FP64 and returns `E` in eV, `−∂E/∂R` in eV/Å
+and `−∂E/∂M` in eV/μB. Magnetic forces are unprojected. Pass the current
+JAX-MD neighbor list with `neighbor=` or omit it to use all distinct pairs.
+Use `space.free()` for open boundaries. A periodic box must allow the
+minimum-image convention at the model cutoff. For multiple periodic images
+per pair, use [the fixed-cell MD driver](#fixed-cell-molecular-dynamics).
+
 ## Training and precision
 
 Use `--backend jax` or set the following fields in an existing training YAML.

@@ -38,6 +38,24 @@ python -m step evaluate --model results/fc/best_model.pth --input examples/synth
 
 `--input` 也可以指定测试集的图目录。用 `--batch-size` 设置批大小，`--num-workers` 设置读图进程数。磁力投影默认沿用训练设置，可用 `--project-magnetic-forces` 开启或 `--no-project-magnetic-forces` 关闭。也可以使用[评估配置](../configs/evaluate.yaml)运行 `python -m step evaluate --config configs/evaluate.yaml`。
 
+## JAX-SMD 接口
+
+安装 `python -m pip install -e ".[jax]"` 后，已有 STEP v3 检查点可直接用于自旋与原子耦合动力学。以示例的 10 Å 周期立方盒为例，先加载一次势函数，每步传入位置 `R`（Å）和磁矩 `M`（μB）。
+
+```python
+from ase.io import read
+from jax_md import space
+from step.jax_smd import load_potential
+
+atoms = read("examples/synthetic/test.extxyz", index=0)
+displacement, _ = space.periodic(10.0)
+potential = load_potential("results/fc/best_model.pth", atoms.get_chemical_symbols(), displacement)
+R, M = atoms.positions, atoms.arrays["magnetic_moment"]
+E, F, Fm = potential(R, M)
+```
+
+两个输入的形状均为 `(N, 3)`。返回总能量、原子力和未投影磁力，积分由调用方处理。周期体系需满足最小镜像条件。可选参数 `neighbor=` 接收当前的 JAX-MD 邻居表。
+
 ## JAX 训练和 JAX-MD
 
 在源码根目录执行以下命令。JAX 训练默认使用双精度。若已有单精度图，重新从原始数据建双精度图时请在 YAML 中指定新的 `processed_dir`。

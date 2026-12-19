@@ -19,12 +19,24 @@ from ..training import load_model_and_config
 from .model import JAXModel, device_for
 
 
+def type_indices(reference, elements, symbols):
+    """Map chemical symbols to the checkpoint's element order."""
+    if len(set(elements)) != reference.num_types or len(elements) != reference.num_types:
+        raise ValueError("Checkpoint element order is inconsistent with num_types")
+    symbols = tuple(symbols)
+    unknown = set(symbols) - set(elements)
+    if unknown:
+        raise ValueError(f"Undeclared elements: {sorted(unknown)}")
+    return np.array([elements.index(s) for s in symbols], dtype=np.int32)
+
+
 def make_energy_fn(model, params, numbers, moments, displacement_fn):
     """Build a scalar JAX-MD energy function for one minimum-image system.
 
     Pass a JAX-MD NeighborList as the 'neighbor' keyword. Without one all
     distinct pairs are used. The caller manages allocation, updates and
     overflow. Pass magmoms or weights at call time to differentiate them.
+    With moments=None, supply the moments on each call as energy(R, M).
     """
     numbers = np.asarray(numbers)
     if numbers.ndim != 1 or not len(numbers) or numbers.dtype.kind not in "iu":
@@ -33,12 +45,13 @@ def make_energy_fn(model, params, numbers, moments, displacement_fn):
         raise ValueError("Invalid STEP type indices")
     n = len(numbers)
     numbers = jnp.asarray(numbers)
-    moments = jnp.asarray(moments)
-    if moments.shape != (n, 3):
-        raise ValueError("Expected moment vectors of shape (N, 3)")
+    if moments is not None:
+        moments = jnp.asarray(moments)
+        if moments.shape != (n, 3):
+            raise ValueError("Expected moment vectors of shape (N, 3)")
 
-    def energy(position, *, neighbor=None, magmoms=moments, weights=params, **kwargs):
-        if position.shape != (n, 3) or magmoms.shape != (n, 3):
+    def energy(position, magmoms=moments, *, neighbor=None, weights=params, **kwargs):
+        if magmoms is None or position.shape != (n, 3) or magmoms.shape != (n, 3):
             raise ValueError("Position and moment arrays must have shape (N, 3)")
         if neighbor is None:
             i, j = np.triu_indices(n, k=1)
@@ -212,13 +225,7 @@ def run_md(
     if not np.isfinite(atoms.get_momenta()).all():
         raise ValueError("Initial momenta must be finite")
 
-    elements = config["elements"]
-    if len(set(elements)) != reference.num_types or len(elements) != reference.num_types:
-        raise ValueError("Checkpoint element order is inconsistent with num_types")
-    symbols = atoms.get_chemical_symbols()
-    unknown = set(symbols) - set(elements)
-    if unknown:
-        raise ValueError(f"Undeclared elements: {sorted(unknown)}")
+    numbers = type_indices(reference, config["elements"], atoms.get_chemical_symbols())
     moment_key = moment_key or config["data"]["magnetic_moment_key"]
     force_key = config["data"].get("magnetic_force_key") or "magnetic_force"
     if moment_key == force_key or {moment_key, force_key} & {
@@ -254,7 +261,7 @@ def run_md(
     )
     graph = jax.device_put(
         dict(
-            numbers=np.array([elements.index(s) for s in symbols], dtype=np.int32),
+            numbers=numbers,
             batch=np.zeros(len(atoms), dtype=np.int32),
             energy=np.zeros(1),
         ),

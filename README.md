@@ -78,6 +78,8 @@ step-potential evaluate --backend jax --verify-torch --model results/jax/best_mo
 step-potential md --model results/jax/best_model.pth --input examples/synthetic/test.extxyz --steps 100 --dt-fs 0.5 --temperature-K 300 --output results/jax/nve.extxyz
 ```
 
+For a spin–lattice dynamics loop, [the JAX-SMD interface](docs/jax-md.md#jax-smd-interface)
+returns energy, atomic forces and magnetic forces from positions and moments.
 See the [JAX guide](docs/jax-md.md) for graph precision, backend comparisons,
 NVE, Langevin NVT, optional spin precession and the JAX-MD energy function.
 
