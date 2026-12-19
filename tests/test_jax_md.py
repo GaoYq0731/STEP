@@ -25,11 +25,12 @@ EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "synthetic"
 
 
 @pytest.fixture
-def system():
+def system(request):
     torch.manual_seed(234)
     model = STEPModel(
         2,
         [0],
+        edge_tp=getattr(request, "param", "fc"),
         cutoff=2.8,
         num_layers=2,
         num_features=3,
@@ -207,19 +208,30 @@ def test_md_rejects_invalid_input(system):
         next(run_md(model, config, atoms, steps=1))
 
 
-def test_jax_smd_checkpoint(system, tmp_path):
+@pytest.mark.parametrize(
+    "system,tp_backend", [("fc", "native"), ("uvu", "cueq"), ("fc", "cueq")], indirect=["system"]
+)
+def test_jax_smd_checkpoint(system, tmp_path, tp_backend):
     import jax
     from jax_md import partition, space
 
     from step.jax_smd import load_potential
 
+    if tp_backend == "cueq":
+        pytest.importorskip("cuequivariance_jax")
     model, config, atoms = system
     path = tmp_path / "model.pth"
+    # Promote a real float32 checkpoint, including its rounded Wigner buffers.
+    if tp_backend == "cueq":
+        model.float()
     save_checkpoint(path, model, config, 1, 0.0)
+    model.double()
     atoms.cell = np.eye(3) * 10
     atoms.positions[0, 0] += 10.0
     displacement, _ = space.periodic(10.0)
-    potential = jax.jit(load_potential(path, atoms.get_chemical_symbols(), displacement))
+    potential = load_potential(
+        path, atoms.get_chemical_symbols(), displacement, tp_backend=tp_backend
+    )
     for use_list in (False, True):
         moments = atoms.arrays["magnetic_moment"]
         neighbors = None
@@ -234,6 +246,10 @@ def test_jax_smd_checkpoint(system, tmp_path):
         np.testing.assert_allclose(value, expected["energy"][0], rtol=5e-15, atol=5e-15)
         np.testing.assert_allclose(forces, expected["forces"], rtol=5e-15, atol=5e-15)
         np.testing.assert_allclose(magnetic, expected["magnetic_forces"], rtol=5e-15, atol=5e-15)
+        # Under time reversal E and F are even, while the magnetic force is odd.
+        reversed_state = potential(atoms.positions, -moments, neighbor=neighbors)
+        for result, target in zip(reversed_state, (value, forces, -magnetic)):
+            np.testing.assert_allclose(result, target, rtol=5e-15, atol=5e-15)
 
 
 @pytest.mark.parametrize("layout", ["Dense", "Sparse", "OrderedSparse", None])
@@ -316,9 +332,14 @@ def test_langevin_matches_jax_md(system):
         np.testing.assert_allclose(frame.get_momenta(), state.momentum, rtol=5e-15, atol=5e-15)
 
 
-def test_spin_lattice_step_against_torch(system):
+@pytest.mark.parametrize(
+    "system,tp_backend", [("fc", "native"), ("uvu", "cueq"), ("fc", "cueq")], indirect=["system"]
+)
+def test_spin_lattice_step_against_torch(system, tp_backend):
     from scipy.spatial.transform import Rotation
 
+    if tp_backend == "cueq":
+        pytest.importorskip("cuequivariance_jax")
     model, config, atoms = system
     dt_fs = 0.6
     rate = 1.8
@@ -339,7 +360,7 @@ def test_spin_lattice_step_against_torch(system):
         ref.set_array("magnetic_moment", rotate(m, mid, dt_fs / 2))
 
     for step, frame in enumerate(
-        run_md(model, config, atoms, steps=4, dt_fs=dt_fs, spin_rate=rate)
+        run_md(model, config, atoms, steps=4, dt_fs=dt_fs, spin_rate=rate, tp_backend=tp_backend)
     ):
         if step:
             spin_half()

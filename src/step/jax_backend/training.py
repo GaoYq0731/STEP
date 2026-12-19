@@ -52,10 +52,10 @@ def _batch(batch, model, device):
     return as_jax(inputs, device)
 
 
-def predictor(reference, device):
+def predictor(reference, device, *, tp_backend="native"):
     """Adapt the pure JAX predictor to the common host-side metrics and plots."""
     device = device_for(device)
-    model, params = JAXModel.from_torch(reference, device)
+    model, params = JAXModel.from_torch(reference, device, tp_backend=tp_backend)
     evaluate = jax.jit(model.predict)
 
     def predict(batch):
@@ -104,7 +104,9 @@ def _training_step(model, unpack, settings, group, decay):
             jnp.sqrt(peak if amsgrad else second) / jnp.sqrt(correction2).astype(flat.dtype) + eps
         )
         flat -= (lr / correction1).astype(flat.dtype) * first / denom
-        shadow = decay * shadow + (1 - decay) * flat
+        # Match PyTorch's shadow.mul_(decay).add_(flat, alpha=1-decay).
+        # Keep the new term first so XLA can fuse it with the addition.
+        shadow = (1 - decay) * flat + jax.lax.optimization_barrier(decay * shadow)
         return (flat, shadow, first, second, peak, count), metrics
 
     return step
@@ -115,7 +117,9 @@ class JAXRunner:
 
     def __init__(self, reference, optimizer, ema, settings):
         self.device = device_for(settings["device"])
-        self.model, params = JAXModel.from_torch(reference, self.device)
+        self.model, params = JAXModel.from_torch(
+            reference, self.device, tp_backend=settings.get("tp_backend", "native")
+        )
         self.parameters = dict(reference.named_parameters())
         self.ema = ema
         self.optimizer = optimizer

@@ -30,6 +30,13 @@ jax = [
   "jax-md>=0.2.26",
   "e3nn-jax>=0.20.7",
 ]
+cueq = [
+  "jax>=0.5",
+  "jax-md>=0.2.26",
+  "e3nn-jax>=0.20.7",
+  "cuequivariance==0.14.1",
+  "cuequivariance-jax==0.14.1",
+]
 dev = [
   "ruff>=0.5",
   "pytest>=8",

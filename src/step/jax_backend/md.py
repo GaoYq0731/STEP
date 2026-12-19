@@ -66,7 +66,9 @@ def make_energy_fn(model, params, numbers, moments, displacement_fn):
         else:
             raise ValueError(f"Unknown JAX-MD neighbor format {neighbor.format}")
         valid = ((edges >= 0) & (edges < n)).all(axis=0) & (edges[0] != edges[1])
-        edges = jnp.where(valid, edges, 0)
+        # Spread masked slots over nodes, including Dense row padding.
+        padding = jnp.arange(edges.shape[1], dtype=edges.dtype) % n
+        edges = jnp.where(valid, edges, padding)
         dst, src = edges
         vectors = jax.vmap(lambda a, b: displacement_fn(a, b, **kwargs))(
             position[src], position[dst]
@@ -196,6 +198,7 @@ def run_md(
     spin_rate=0.0,
     device="auto",
     moment_key=None,
+    tp_backend="native",
 ):
     """Yield ASE frames at step zero, each output interval, and the final step.
 
@@ -244,7 +247,7 @@ def run_md(
         raise ValueError(f"Expected finite {moment_key} vectors with shape (N, 3)")
 
     device = device_for(device)
-    model, params = JAXModel.from_torch(reference, device, double=True)
+    model, params = JAXModel.from_torch(reference, device, double=True, tp_backend=tp_backend)
     atoms = atoms.copy()
     kT = (temperature_K or 0) * units.kB
     predict, spin_half, drift, finish = _integrator(
@@ -332,6 +335,12 @@ def main(argv=None):
     parser.add_argument("--skin", type=float, default=0.5, help="neighbor skin in Angstrom")
     parser.add_argument("--spin-rate", type=float, default=0, help="precession rate in muB/(eV fs)")
     parser.add_argument("--device", default="auto")
+    parser.add_argument(
+        "--tp-backend",
+        choices=("native", "cueq"),
+        default="native",
+        help="JAX tensor product implementation",
+    )
     parser.add_argument("--moment-key", help="override moment field name")
     args = vars(parser.parse_args(argv))
     output = args.pop("output")

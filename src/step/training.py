@@ -20,7 +20,13 @@ from torch.nn import functional as F
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
-from .config import graph_cutoff, public_config, resolve_path, training_dtype
+from .config import (
+    graph_cutoff,
+    public_config,
+    resolve_path,
+    training_dtype,
+    validate_training_backend,
+)
 from .data import GraphDataset, collate_graphs, fit_element_reference_energies
 from .model_for_hub import STEPModel
 
@@ -677,8 +683,7 @@ def _plot_detailed(history: Dict[str, List[float]], path: Path, loss_type: str) 
 def train(config: Dict[str, object]) -> Path:
     config = copy.deepcopy(config)
     backend = config["training"].setdefault("backend", "torch")
-    if backend not in ("torch", "jax"):
-        raise ValueError("training.backend must be torch or jax")
+    validate_training_backend(config)
     config["training"]["dtype"] = training_dtype(config)
     dtype = getattr(torch, training_dtype(config))
     seed = int(config["training"]["seed"])
@@ -791,7 +796,8 @@ def train(config: Dict[str, object]) -> Path:
         from .jax_backend.training import JAXRunner
 
         runner = JAXRunner(model, optimizer, ema, config["training"])
-    print(f"Backend {backend} | {dtype} | {runner.device if runner else device}")
+    tp_label = f" | TP {config['training'].get('tp_backend', 'native')}" if runner else ""
+    print(f"Backend {backend} | {dtype} | {runner.device if runner else device}{tp_label}")
 
     def run_epoch(loader, training, description=None):
         if runner is not None:

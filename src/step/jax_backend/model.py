@@ -66,7 +66,7 @@ def _linear(module):
     return apply
 
 
-def _tensor_product(module):
+def _couplings(module):
     # Use the actual v3 buffers, including their original rounding when a
     # float32 checkpoint is promoted to float64 for dynamics.
     wigner = {
@@ -74,14 +74,41 @@ def _tensor_product(module):
         for name, value in module.named_buffers()
         if "_w3j_" in name
     }
-    paths = []
     for ins, part in _paths(module):
         a = module.irreps_in1[ins.i_in1].ir.l
         b = module.irreps_in2[ins.i_in2].ir.l
         c = module.irreps_out[ins.i_out].ir.l
         # e3nn specializes scalar paths with an exact 1/sqrt(dim) factor.
         cg = wigner[f"_w3j_{a}_{b}_{c}"] if min(a, b, c) else None
-        paths.append((ins, part, cg, c))
+        yield ins, part, cg, c
+
+
+def _angular_product(x, y, cg, ell):
+    if cg is not None:
+        return jnp.einsum("nui,nvj,ijk->nuvk", x, y, cg)
+    if ell == 0:
+        return jnp.einsum("nui,nvi->nuv", x, y)[..., None] / math.sqrt(x.shape[-1])
+    return x[:, :, None, :] * y[:, None, :, :] / math.sqrt(2 * ell + 1)
+
+
+def _channel_product(x, y, w, cg, ell):
+    """Contract shared channel weights along the smallest angular dimension."""
+    dz = 2 * ell + 1
+    if dz <= min(x.shape[2], y.shape[2]):
+        return jnp.einsum("uvw,nuvk->nwk", w, _angular_product(x, y, cg, ell))
+    if x.shape[2] <= y.shape[2]:
+        wx = jnp.einsum("uvw,nui->niwv", w, x)
+        xy = jnp.einsum("niwv,nvj->nwij", wx, y)
+    else:
+        wy = jnp.einsum("uvw,nvj->njwu", w, y)
+        xy = jnp.einsum("njwu,nui->nwij", wy, x)
+    if cg is None:
+        return xy.reshape(*xy.shape[:2], dz) / math.sqrt(dz)
+    return jnp.einsum("nwij,ijk->nwk", xy, cg)
+
+
+def _tensor_product(module):
+    paths = list(_couplings(module))
     shapes = [(mul, ir.dim) for mul, ir in module.irreps_out]
     shared = module.shared_weights
 
@@ -91,18 +118,14 @@ def _tensor_product(module):
         for ins, part, cg, ell in paths:
             x, y = left[ins.i_in1], right[ins.i_in2]
             w = weights[..., part].reshape((*weights.shape[:-1], *ins.path_shape))
-            if cg is not None:
-                xy = jnp.einsum("nui,nvj,ijk->nuvk", x, y, cg)
-            elif ell == 0:
-                xy = jnp.einsum("nui,nvi->nuv", x, y)[..., None] / math.sqrt(x.shape[-1])
-            else:
-                xy = x[:, :, None, :] * y[:, None, :, :] / math.sqrt(2 * ell + 1)
             if shared:
-                value = jnp.einsum("uvw,nuvk->nwk", w, xy)
-            elif ins.connection_mode == "uvu":
-                value = jnp.einsum("nuv,nuvk->nuk", w, xy)
+                value = _channel_product(x, y, w, cg, ell)
             else:
-                value = jnp.einsum("nuvw,nuvk->nwk", w, xy)
+                xy = _angular_product(x, y, cg, ell)
+                if ins.connection_mode == "uvu":
+                    value = jnp.einsum("nuv,nuvk->nuk", w, xy)
+                else:
+                    value = jnp.einsum("nuvw,nuvk->nwk", w, xy)
             value = value * ins.path_weight
             prev = out[ins.i_out]
             out[ins.i_out] = value if prev is None else prev + value
@@ -137,7 +160,7 @@ def _mlp(p, name, x, hidden, output=True):
 
 
 class _Layer:
-    def __init__(self, layer, index):
+    def __init__(self, layer, index, tp_backend, device):
         self.prefix = f"layers.{index}."
         self.linear = {
             name: _linear(getattr(layer, name))
@@ -150,7 +173,29 @@ class _Layer:
                 "skip",
             )
         }
-        self.edge = _tensor_product(layer.tensor_product)
+        tp = layer.tensor_product
+        # Only the first layer has a known magnetic parity per input block.
+        # UVU and the fused FC implementation keep each path separate.
+        self.fc_groups = None
+        if tp_backend == "cueq" and layer.edge_tp == "fc":
+            self.fc_groups = [
+                ([i for i, t in enumerate(tp.instructions) if t.i_out == k], mul, ir.dim)
+                for k, (mul, ir) in enumerate(tp.irreps_out)
+            ]
+        self.reversal_signs = None
+        if index == 0 and (layer.edge_tp == "uvu" or self.fc_groups is not None):
+            self.reversal_signs = tuple(
+                (-1) ** tp.irreps_in1[ins.i_in1].ir.l for ins in tp.instructions
+            )
+        if tp_backend == "cueq":
+            from .cueq import edge_convolution
+
+            self.convolution = edge_convolution(
+                tp, _couplings(tp), device, fc=layer.edge_tp == "fc"
+            )
+        else:
+            self.convolution = None
+            self.edge = _tensor_product(tp)
         self.center = _tensor_product(layer.center_environment_product)
         self.scale = math.sqrt(layer.avg_num_neighbors)
         self.scalar_norm = layer.gate.act_scalars.acts[0].cst
@@ -162,16 +207,33 @@ class _Layer:
     def weights(self, p, scaled, prefactor, envelope):
         radial = jnp.sin(scaled * self.frequencies) * prefactor * envelope
         hidden = _mlp(p, self.prefix + "radial_mlp", radial, self.hidden, output=False)
-        return _dense(p, self.prefix + "tp_weight_proj", hidden) * envelope
+        name = self.prefix + "tp_weight_proj"
+        if self.fc_groups is not None:
+            kernel = jnp.concatenate([p[name + ".weight"], p[name + ".bias"][:, None]], axis=1)
+            radial = jnp.concatenate([hidden, jnp.ones_like(envelope)], axis=1) * envelope
+            return radial, kernel
+        return _dense(p, name, hidden) * envelope
 
-    def update(self, p, x, edges, harmonics, weights):
+    def environment(self, p, x, edges, harmonics, weights):
+        dst, src = edges
+        inputs = self.linear["linear_input"](x, p[self.prefix + "linear_input.weight"])
+        transformed = [v / self.scale for v in inputs]
+        if self.convolution is not None:
+            return self.convolution(transformed, harmonics, weights, src, dst)
+        messages = self.edge([v[src] for v in transformed], harmonics, weights)
+        return [jax.ops.segment_sum(m, dst, len(x[0])) for m in messages]
+
+    def update(self, p, x, env):
         def linear(name, features):
             return self.linear[name](features, p[self.prefix + name + ".weight"])
 
-        dst, src = edges
-        transformed = [(v / self.scale)[src] for v in linear("linear_input", x)]
-        messages = self.edge(transformed, harmonics, weights)
-        env = [jax.ops.segment_sum(m, dst, len(x[0])) for m in messages]
+        if self.fc_groups is not None:
+            env = [
+                sum(env[i] for i in inputs)
+                if inputs
+                else jnp.zeros((len(x[0]), mul, dim), x[0].dtype)
+                for inputs, mul, dim in self.fc_groups
+            ]
         coupled = self.center(
             linear("linear_environment", env),
             linear("linear_center", x),
@@ -189,14 +251,32 @@ class _Layer:
             gated.append(tensor * (jax.nn.sigmoid(gate) * self.gate_norm))
         return [a + b for a, b in zip(linear("output_linear", gated), linear("skip", x))]
 
+    def update_pair(self, p, positive, negative, edges, angular, weights):
+        env = self.environment(p, positive, edges, angular, weights)
+        if self.reversal_signs is not None:
+            reverse = [sign * v for sign, v in zip(self.reversal_signs, env)]
+        else:
+            reverse = self.environment(p, negative, edges, angular, weights)
+
+        # Node operations are independent, so both orientations share one
+        # batch without duplicating any per-edge data.
+        def join(a, b):
+            return [jnp.concatenate((u, v)) for u, v in zip(a, b)]
+
+        n = len(positive[0])
+        out = self.update(p, join(positive, negative), join(env, reverse))
+        return [v[:n] for v in out], [v[n:] for v in out]
+
 
 class JAXModel:
     """Static STEP architecture. Pass parameters explicitly to jit, grad or vmap."""
 
-    def __init__(self, model):
+    def __init__(self, model, *, tp_backend="native", device=None):
+        if tp_backend not in ("native", "cueq"):
+            raise ValueError("tp_backend must be native or cueq")
         if model.energy_scale.element_size() == 8:
             jax.config.update("jax_enable_x64", True)
-        self.layers = [_Layer(layer, i) for i, layer in enumerate(model.layers)]
+        self.layers = [_Layer(layer, i, tp_backend, device) for i, layer in enumerate(model.layers)]
         self.cutoff = model.cutoff
         self.order = model.cutoff_polynomial_order
         self.lmax_position = model.lmax_position
@@ -205,13 +285,15 @@ class JAXModel:
         self.reference = float(model.embedding.magnetic_moment_reference)
         self.references = model.element_reference_energies.detach().cpu().numpy().copy()
         self.scale = float(model.energy_scale)
-        self.reversal = model.enforce_time_reversal
+        self.reversal = (
+            model.enforce_time_reversal and self.lmax_magnetic > 0 and bool(self.magnetic_types)
+        )
         self.readout_hidden = len(model.readout_hidden_dims)
 
     @classmethod
-    def from_torch(cls, model, device=None, *, double=False):
+    def from_torch(cls, model, device=None, *, double=False, tp_backend="native"):
         """Return the static model and a trainable pytree keyed by STEP parameter name."""
-        potential = cls(model)
+        potential = cls(model, tp_backend=tp_backend, device=device)
         if double:
             jax.config.update("jax_enable_x64", True)
         params = jax.device_put(
@@ -271,11 +353,15 @@ class JAXModel:
         scalars = [positive[0][..., 0]]
         for layer in self.layers:
             weights = layer.weights(params, x, prefactor, envelope)
-            positive = layer.update(params, positive, edges, angular, weights)
-            values = positive[0]
             if self.reversal:
-                negative = layer.update(params, negative, edges, angular, weights)
-                values = (values + negative[0]) * 0.5
+                positive, negative = layer.update_pair(
+                    params, positive, negative, edges, angular, weights
+                )
+                values = (positive[0] + negative[0]) * 0.5
+            else:
+                env = layer.environment(params, positive, edges, angular, weights)
+                positive = layer.update(params, positive, env)
+                values = positive[0]
             scalars.append(values[..., 0])
         learned = sum(
             _mlp(params, f"readouts.{i}", features, self.readout_hidden)

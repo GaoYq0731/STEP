@@ -34,11 +34,14 @@ class _Evaluator:
         backend="torch",
         dtype=None,
         verify_torch=False,
+        tp_backend="native",
     ):
         if backend not in ("torch", "jax") or dtype not in (None, "float32", "float64"):
             raise ValueError("Invalid evaluation backend or dtype")
         if verify_torch and backend != "jax":
             raise ValueError("--verify-torch requires --backend jax")
+        if tp_backend != "native" and backend != "jax":
+            raise ValueError("--tp-backend cueq requires --backend jax")
         self.verify_torch = verify_torch
         self.max_abs_error = {}
         self.device = torch.device("cpu") if backend == "jax" else _device(device)
@@ -51,7 +54,7 @@ class _Evaluator:
         if backend == "jax":
             from .jax_backend.training import predictor
 
-            self.jax_predict = predictor(model, device)
+            self.jax_predict = predictor(model, device, tp_backend=tp_backend)
         data = config["data"]
         self.project = config["training"].get("project_magnetic_forces", False)
         self.fields = dict(
@@ -274,6 +277,9 @@ def main(argv=None):
     )
     parser.add_argument("--device")
     parser.add_argument("--backend", choices=("torch", "jax"))
+    parser.add_argument(
+        "--tp-backend", choices=("native", "cueq"), help="JAX tensor product implementation"
+    )
     parser.add_argument("--dtype", choices=("float32", "float64"))
     parser.add_argument(
         "--verify-torch",
@@ -312,6 +318,7 @@ def main(argv=None):
         args.backend or cfg.get("backend", "torch"),
         args.dtype or cfg.get("dtype"),
         verify_torch=args.verify_torch,
+        tp_backend=args.tp_backend or cfg.get("tp_backend", "native"),
     )
     for key, default in (
         ("batch_size", 64 if args.config else 1),

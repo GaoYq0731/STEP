@@ -38,6 +38,7 @@ data:
 
 training:
   backend: torch  # torch or jax (install the jax extra)
+  # tp_backend: cueq  # optional acceleration for JAX FC and UVU (see docs/jax-md.md)
   # dtype: float64  # defaults to float32 for torch and float64 for jax
   output_dir: ../results/example
   seed: 7

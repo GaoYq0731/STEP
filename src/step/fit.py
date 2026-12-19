@@ -73,6 +73,9 @@ def main(argv=None) -> None:
     parser.add_argument("--edge-tp", choices=("fc", "uvu"), help="override model.edge_tp")
     parser.add_argument("--device", help="override training.device")
     parser.add_argument("--backend", choices=("torch", "jax"), help="override training.backend")
+    parser.add_argument(
+        "--tp-backend", choices=("native", "cueq"), help="JAX tensor product implementation"
+    )
     parser.add_argument("--dtype", choices=("float32", "float64"), help="override training.dtype")
     parser.add_argument(
         "--preprocessed",
@@ -81,15 +84,11 @@ def main(argv=None) -> None:
     )
     args = parser.parse_args(argv)
 
-    config = load_config(args.config, preprocessed=args.preprocessed)
+    fields = ("device", "backend", "tp_backend", "dtype")
+    overrides = {key: getattr(args, key) for key in fields if getattr(args, key) is not None}
+    config = load_config(args.config, preprocessed=args.preprocessed, training_overrides=overrides)
     if args.edge_tp:
         config["model"]["edge_tp"] = args.edge_tp
-    if args.device:
-        config["training"]["device"] = args.device
-    if args.backend:
-        config["training"]["backend"] = args.backend
-    if args.dtype:
-        config["training"]["dtype"] = args.dtype
     if args.output_dir:
         output_dir = Path(args.output_dir).expanduser().resolve()
     else:
