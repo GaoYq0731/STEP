@@ -37,6 +37,8 @@ data:
   num_workers: 0
 
 training:
+  backend: torch  # torch or jax (install the jax extra)
+  # dtype: float64  # defaults to float32 for torch and float64 for jax
   output_dir: ../results/example
   seed: 7
   validation_fraction: 0.1

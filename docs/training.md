@@ -94,6 +94,9 @@ converts all frames. Splitting happens only during training.
   evaluates the two moment orientations independently. `shared_radial` reuses
   distance-dependent radial weights. Select it with `model.time_reversal_mode`.
 - Set `training.device` to `cpu`, `cuda`, `cuda:0` or `auto`. The synthetic example selects CPU.
+- Set `training.backend` to `torch` (default) or `jax`. Override `training.dtype`
+  with `--dtype float32` or `--dtype float64`. See [JAX and JAX-MD](jax-md.md)
+  for matched precision and verification.
 - Without `--output-dir`, training creates a timestamped subdirectory under
   `training.output_dir`. The default base is `results` next to the YAML.
 - For evaluation and export use `best_model.pth`, selected by validation loss with exponential
@@ -101,7 +104,8 @@ converts all frames. Splitting happens only during training.
   `last_checkpoint.pth`, keep its companion best model nearby, increase the total
   epoch count and choose a fresh output directory. Keep the architecture, seed,
   split and normalization unchanged. Resume restores optimizer and scheduler state.
-  Exact replay of the random sequence is not guaranteed.
+  New checkpoints save the CPU shuffle RNG state. Older files lack this state,
+  so their batch order may differ after resuming.
 
 ## Evaluation
 

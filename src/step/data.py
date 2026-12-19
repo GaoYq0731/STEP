@@ -67,15 +67,13 @@ def collate_graphs(graphs: Sequence[Dict[str, torch.Tensor]]) -> Dict[str, torch
 
         has_virial = "virial" in graph
         virial_mask.append(has_virial)
-        virials.append(
-            graph["virial"] if has_virial else torch.full((3, 3), torch.nan, dtype=torch.float32)
-        )
+        virials.append(graph["virial"] if has_virial else graph["pos"].new_full((3, 3), torch.nan))
         has_magnetic_forces = "magnetic_forces" in graph
         magnetic_force_mask.append(torch.full((atom_count,), has_magnetic_forces, dtype=torch.bool))
         magnetic_forces.append(
             graph["magnetic_forces"]
             if has_magnetic_forces
-            else torch.full((atom_count, 3), torch.nan, dtype=torch.float32)
+            else graph["pos"].new_full((atom_count, 3), torch.nan)
         )
         offset += atom_count
 

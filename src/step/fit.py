@@ -7,7 +7,9 @@ import shutil
 from datetime import datetime
 from pathlib import Path
 
-from step.config import graph_cutoff, load_config, resolve_path
+import torch
+
+from step.config import graph_cutoff, load_config, resolve_path, training_dtype
 from step.data import GraphDataset
 from step.preprocessing import preprocess_dataset
 from step.training import element_numbers, train
@@ -37,7 +39,12 @@ def _prepare_graphs(config):
             cell_label_kind=data["cell_label_kind"],
             cell_label_key=data["cell_label_key"],
         )
-        preprocess_dataset(input_path=source, output_dir=destination, **fields)
+        preprocess_dataset(
+            input_path=source,
+            output_dir=destination,
+            dtype=getattr(torch, training_dtype(config)),
+            **fields,
+        )
         GraphDataset(destination, fields)
 
 
@@ -46,7 +53,12 @@ def preprocess_main(argv=None):
         prog="step-potential preprocess", description="Build graph files from labelled structures"
     )
     parser.add_argument("--config", required=True, help="training YAML file")
-    _prepare_graphs(load_config(parser.parse_args(argv).config))
+    parser.add_argument("--dtype", choices=("float32", "float64"))
+    args = parser.parse_args(argv)
+    config = load_config(args.config)
+    if args.dtype:
+        config["training"]["dtype"] = args.dtype
+    _prepare_graphs(config)
 
 
 def main(argv=None) -> None:
@@ -60,6 +72,8 @@ def main(argv=None) -> None:
     )
     parser.add_argument("--edge-tp", choices=("fc", "uvu"), help="override model.edge_tp")
     parser.add_argument("--device", help="override training.device")
+    parser.add_argument("--backend", choices=("torch", "jax"), help="override training.backend")
+    parser.add_argument("--dtype", choices=("float32", "float64"), help="override training.dtype")
     parser.add_argument(
         "--preprocessed",
         action="store_true",
@@ -72,6 +86,10 @@ def main(argv=None) -> None:
         config["model"]["edge_tp"] = args.edge_tp
     if args.device:
         config["training"]["device"] = args.device
+    if args.backend:
+        config["training"]["backend"] = args.backend
+    if args.dtype:
+        config["training"]["dtype"] = args.dtype
     if args.output_dir:
         output_dir = Path(args.output_dir).expanduser().resolve()
     else:

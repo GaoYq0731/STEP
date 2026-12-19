@@ -26,10 +26,32 @@ from .training import (
 class _Evaluator:
     """Load a checkpoint once and use the same neighbour convention as training."""
 
-    def __init__(self, checkpoint, device="auto", moment_key=None):
-        self.device = _device(device)
+    def __init__(
+        self,
+        checkpoint,
+        device="auto",
+        moment_key=None,
+        backend="torch",
+        dtype=None,
+        verify_torch=False,
+    ):
+        if backend not in ("torch", "jax") or dtype not in (None, "float32", "float64"):
+            raise ValueError("Invalid evaluation backend or dtype")
+        if verify_torch and backend != "jax":
+            raise ValueError("--verify-torch requires --backend jax")
+        self.verify_torch = verify_torch
+        self.max_abs_error = {}
+        self.device = torch.device("cpu") if backend == "jax" else _device(device)
         model, config = load_model_and_config(checkpoint)
+        if dtype:
+            model.to(dtype=getattr(torch, dtype))
         self.model = model.eval().to(self.device)
+        self.tolerance = 128 * torch.finfo(self.model.energy_scale.dtype).eps
+        self.jax_predict = None
+        if backend == "jax":
+            from .jax_backend.training import predictor
+
+            self.jax_predict = predictor(model, device)
         data = config["data"]
         self.project = config["training"].get("project_magnetic_forces", False)
         self.fields = dict(
@@ -43,6 +65,25 @@ class _Evaluator:
 
     @torch.enable_grad()
     def predict_graph(self, graph):
+        if self.jax_predict is not None:
+            pred = self.jax_predict(graph)
+            if self.verify_torch:
+                reference = predictions_with_derivatives(self.model, graph, create_graph=False)
+                for key, tensor in reference.items():
+                    if not torch.isfinite(tensor).all() or not torch.isfinite(pred[key]).all():
+                        raise FloatingPointError(f"Non-finite {key} in backend comparison")
+                    delta = (pred[key] - tensor.detach()).abs()
+                    self.max_abs_error[key] = max(
+                        self.max_abs_error.get(key, 0.0), float(delta.max())
+                    )
+                    torch.testing.assert_close(
+                        pred[key],
+                        tensor.detach(),
+                        rtol=self.tolerance,
+                        atol=self.tolerance,
+                        msg=lambda msg: f"JAX/Torch mismatch for {key}: {msg}",
+                    )
+            return pred
         pred = predictions_with_derivatives(self.model, graph, create_graph=False)
         return {key: value.detach() for key, value in pred.items()}
 
@@ -61,19 +102,29 @@ def _batches(evaluator, path, batch_size, num_workers):
             dataset,
             batch_size=batch_size,
             num_workers=num_workers,
+            multiprocessing_context="spawn" if evaluator.jax_predict and num_workers else None,
             collate_fn=collate_graphs,
             pin_memory=evaluator.device.type == "cuda",
         )
         return
-    graphs = (atoms_to_graph(atoms, **evaluator.fields) for _, atoms in iter_structures(path))
+    graphs = (
+        atoms_to_graph(atoms, **evaluator.fields, dtype=evaluator.model.energy_scale.dtype)
+        for _, atoms in iter_structures(path)
+    )
     while group := list(islice(graphs, batch_size)):
         yield collate_graphs(group)
 
 
 def observations(evaluator, batch):
-    graph = {k: v.to(evaluator.device) for k, v in batch.items()}
+    graph = {
+        k: v.to(
+            evaluator.device,
+            evaluator.model.energy_scale.dtype if v.is_floating_point() else v.dtype,
+        )
+        for k, v in batch.items()
+    }
     pred = evaluator.predict_graph(graph)
-    counts = torch.bincount(graph["batch"]).float()
+    counts = torch.bincount(graph["batch"]).to(pred["energy"].dtype)
     yield "energy_per_atom", graph["energy"] / counts, pred["energy"] / counts
     yield "forces", graph["forces"], pred["forces"]
     mask = (
@@ -180,6 +231,7 @@ def _plot(points, report, path, bins=200, colormap="viridis", font_size=10):
 
 
 def evaluate(evaluator, path, plot=None, *, batch_size=1, num_workers=0, **style):
+    evaluator.max_abs_error = {}
     samples = defaultdict(list)
     for batch in _batches(evaluator, Path(path), batch_size, num_workers):
         for key, target, estimate in observations(evaluator, batch):
@@ -201,6 +253,13 @@ def evaluate(evaluator, path, plot=None, *, batch_size=1, num_workers=0, **style
     report = dict(
         edge_tp=evaluator.model.edge_tp, project_magnetic_forces=evaluator.project, metrics=metrics
     )
+    if evaluator.verify_torch:
+        report["jax_vs_torch"] = dict(
+            dtype=str(evaluator.model.energy_scale.dtype).split(".")[-1],
+            atol=evaluator.tolerance,
+            rtol=evaluator.tolerance,
+            max_abs_error=evaluator.max_abs_error,
+        )
     if plot:
         _plot(points, report, Path(plot), **style)
     return report
@@ -214,6 +273,13 @@ def main(argv=None):
         "--input", type=Path, help="extxyz file or directory of structures or graphs"
     )
     parser.add_argument("--device")
+    parser.add_argument("--backend", choices=("torch", "jax"))
+    parser.add_argument("--dtype", choices=("float32", "float64"))
+    parser.add_argument(
+        "--verify-torch",
+        action="store_true",
+        help="check all JAX energies and derivatives against PyTorch",
+    )
     parser.add_argument("--moment-key", help="override the checkpoint's moment field name")
     parser.add_argument("--batch-size", type=int)
     parser.add_argument("--num-workers", type=int, help="loader processes for saved graphs")
@@ -239,7 +305,14 @@ def main(argv=None):
         outputs.extend(args.plot.with_suffix(ext) for ext in (".png", ".pdf"))
     if len(set(p.resolve() for p in outputs)) != len(outputs) or any(p.exists() for p in outputs):
         parser.error("Use new, distinct output paths")
-    evaluator = _Evaluator(args.model, args.device or cfg.get("device", "auto"), args.moment_key)
+    evaluator = _Evaluator(
+        args.model,
+        args.device or cfg.get("device", "auto"),
+        args.moment_key,
+        args.backend or cfg.get("backend", "torch"),
+        args.dtype or cfg.get("dtype"),
+        verify_torch=args.verify_torch,
+    )
     for key, default in (
         ("batch_size", 64 if args.config else 1),
         ("num_workers", 4 if args.config else 0),

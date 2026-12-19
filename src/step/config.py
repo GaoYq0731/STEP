@@ -88,6 +88,12 @@ def graph_cutoff(config):
     return cutoff
 
 
+def training_dtype(config):
+    settings = config["training"]
+    default = "float64" if settings.get("backend") == "jax" else "float32"
+    return settings.get("dtype", default)
+
+
 def validate_config(config: Dict[str, Any], *, preprocessed=False) -> None:
     if not isinstance(config.get("elements"), list) or not config["elements"]:
         raise ValueError("elements must be a non-empty list of chemical symbols")
@@ -154,6 +160,10 @@ def validate_config(config: Dict[str, Any], *, preprocessed=False) -> None:
         raise ValueError("data.cell_label_key is required when cell labels are enabled")
 
     train = config["training"]
+    if train.get("backend", "torch") not in {"torch", "jax"}:
+        raise ValueError("training.backend must be torch or jax")
+    if training_dtype(config) not in {"float32", "float64"}:
+        raise ValueError("training.dtype must be float32 or float64")
     if split_mode == "random" and not 0.0 < float(train["validation_fraction"]) < 1.0:
         raise ValueError("training.validation_fraction must lie strictly between 0 and 1")
     if train["loss_type"] not in {"mae", "mse"}:

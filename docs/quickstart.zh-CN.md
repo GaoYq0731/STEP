@@ -2,7 +2,7 @@
 
 STEP 采用 [MIT 许可证](../LICENSE)。
 
-公开版提供训练、评估和 LAMMPS 模型导出。FC 普通版和 UVU 加速版使用同一套命令。
+STEP 支持 PyTorch 和 JAX 训练、评估、JAX-MD 动力学及 LAMMPS 导出。FC 和 UVU 使用同一套命令。
 
 ## 安装
 
@@ -37,6 +37,25 @@ python -m step evaluate --model results/fc/best_model.pth --input examples/synth
 评估自动识别架构。结果包含每原子能量、原子力以及可用的磁力和维里张量的平均绝对误差、均方根误差和计数。省略 `--output` 可直接查看结果。上面的命令会同时保存 600 dpi PNG 和 PDF，省略 `--plot` 可跳过绘图。JSON 使用 eV 系列单位，终端和图中误差使用 meV 系列单位。
 
 `--input` 也可以指定测试集的图目录。用 `--batch-size` 设置批大小，`--num-workers` 设置读图进程数。磁力投影默认沿用训练设置，可用 `--project-magnetic-forces` 开启或 `--no-project-magnetic-forces` 关闭。也可以使用[评估配置](../configs/evaluate.yaml)运行 `python -m step evaluate --config configs/evaluate.yaml`。
+
+## JAX 训练和 JAX-MD
+
+在源码根目录执行以下命令。JAX 训练默认使用双精度。若已有单精度图，重新从原始数据建双精度图时请在 YAML 中指定新的 `processed_dir`。
+
+```sh
+python -m pip install -e ".[jax,dev]"
+python -m step train --config examples/synthetic/config.yaml --backend jax --output-dir results/jax
+python -m step evaluate --backend jax --verify-torch --model results/jax/best_model.pth --input examples/synthetic/test.extxyz --output results/jax/precision.json
+python -m step md --model results/jax/best_model.pth --input examples/synthetic/test.extxyz --steps 100 --dt-fs 0.5 --temperature-K 300 --output results/jax/nve.extxyz
+```
+
+两个后端共用 STEP v3 检查点。训练对照时请保持数据、随机种子、模型、批大小和精度一致。PyTorch 训练默认使用单精度，加 `--dtype float64` 可切换为双精度。评估默认沿用检查点精度。`--verify-torch` 会比较逐原子能量、总能量、原子力、磁力和维里张量，在 JSON 的 `jax_vs_torch.max_abs_error` 中给出最大绝对差。训练梯度、参数更新及短轨迹对照可用以下命令复验。
+
+```sh
+python -m pytest -q -s tests/test_jax_backend.py tests/test_jax_md.py
+```
+
+MD 默认读取第一帧，无需能量和力标签。默认固定晶胞、固定磁矩，采用双精度 NVE 积分。有初始动量时会保留，否则按 `--temperature-K` 采样，未指定温度时从静止开始。加 `--ensemble nvt --temperature-K 300 --friction 0.01` 可使用 Langevin 温控，摩擦系数单位为 fs⁻¹。`--spin-rate` 可设置磁矩进动方程 `dM/dt = γ M × F_m` 的有符号系数 γ，单位为 μB/(eV fs)。请根据体系确定系数并检查步长收敛性。详见 [JAX-MD 接口与数值验证](jax-md.md)。
 
 ## LAMMPS 导出
 

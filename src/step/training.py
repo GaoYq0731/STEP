@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import random
+import warnings
 from pathlib import Path
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
@@ -19,7 +20,7 @@ from torch.nn import functional as F
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
-from .config import graph_cutoff, public_config, resolve_path
+from .config import graph_cutoff, public_config, resolve_path, training_dtype
 from .data import GraphDataset, collate_graphs, fit_element_reference_energies
 from .model_for_hub import STEPModel
 
@@ -509,7 +510,8 @@ def load_model_and_config(path, map_location="cpu"):
     """Restore a model and its portable configuration in a single read."""
     checkpoint = torch.load(path, map_location=map_location, weights_only=True)
     _validate_checkpoint(checkpoint)
-    model = STEPModel(**checkpoint["model_init"])
+    dtype = checkpoint["model_state_dict"]["energy_scale"].dtype
+    model = STEPModel(**checkpoint["model_init"]).to(dtype=dtype)
     model.load_state_dict(checkpoint["model_state_dict"])
     return model, checkpoint["model_config"]
 
@@ -530,6 +532,7 @@ def _save_training_checkpoint(
         "format": CHECKPOINT_FORMAT,
         "format_version": CHECKPOINT_VERSION,
         "checkpoint_kind": "training",
+        "shuffle_rng_state": torch.get_rng_state(),
         "model_state_dict": model.state_dict(),
         "model_init": model.initialization_config(),
         "optimizer_state_dict": optimizer.state_dict(),
@@ -556,12 +559,19 @@ def _restore_training_checkpoint(
     _validate_checkpoint(checkpoint)
     if checkpoint.get("checkpoint_kind") != "training":
         raise ValueError("resume_from must point to a STEP training checkpoint")
+    saved_dtype = checkpoint["model_state_dict"]["energy_scale"].dtype
+    if saved_dtype != model.energy_scale.dtype:
+        raise ValueError(
+            f"Resume with --dtype {str(saved_dtype).split('.')[-1]} to match checkpoint precision"
+        )
     if checkpoint["model_init"] != model.initialization_config():
         raise ValueError("resume checkpoint model/statistics do not match this training run")
     model.load_state_dict(checkpoint["model_state_dict"])
     optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
     scheduler.load_state_dict(checkpoint["scheduler_state_dict"])
     ema.load_state_dict(checkpoint["ema_state_dict"])
+    if "shuffle_rng_state" in checkpoint:
+        torch.set_rng_state(checkpoint["shuffle_rng_state"].cpu())
     history = checkpoint.get("history", {"train": [], "validation": []})
     return (
         int(checkpoint["epoch"]),
@@ -665,6 +675,12 @@ def _plot_detailed(history: Dict[str, List[float]], path: Path, loss_type: str) 
 
 
 def train(config: Dict[str, object]) -> Path:
+    config = copy.deepcopy(config)
+    backend = config["training"].setdefault("backend", "torch")
+    if backend not in ("torch", "jax"):
+        raise ValueError("training.backend must be torch or jax")
+    config["training"]["dtype"] = training_dtype(config)
+    dtype = getattr(torch, training_dtype(config))
     seed = int(config["training"]["seed"])
     seed_everything(seed)
     # Keep accuracy comparisons independent from reduced-precision matmul.
@@ -676,6 +692,18 @@ def train(config: Dict[str, object]) -> Path:
     output_dir.mkdir(parents=True, exist_ok=True)
 
     train_graphs, validation_graphs = load_graph_splits(config, seed)
+    if dtype == torch.float64 and any(
+        graph["pos"].dtype == torch.float32 for graph in train_graphs + validation_graphs
+    ):
+        warnings.warn(
+            "Promoting cached float32 data. Use a fresh graph directory for float64 input precision.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+    for graph in train_graphs + validation_graphs:
+        for key, tensor in graph.items():
+            if tensor.is_floating_point():
+                graph[key] = tensor.to(dtype)
     symbols = config["elements"]
     magnetic_types = magnetic_type_indices(symbols, config.get("magnetic_elements", symbols))
     model_section = config["model"]
@@ -688,8 +716,14 @@ def train(config: Dict[str, object]) -> Path:
         fallback_avg_num_neighbors=float(model_section["avg_num_neighbors"]),
     )
 
-    model = build_model(config, statistics)
-    device = _device(str(config["training"]["device"]))
+    # Initialize directly at the selected precision (including e3nn's Wigner buffers).
+    previous_dtype = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(dtype)
+        model = build_model(config, statistics)
+    finally:
+        torch.set_default_dtype(previous_dtype)
+    device = torch.device("cpu") if backend == "jax" else _device(str(config["training"]["device"]))
     model.to(device)
     optimizer = torch.optim.Adam(
         model.parameters(),
@@ -705,20 +739,16 @@ def train(config: Dict[str, object]) -> Path:
         min_lr=float(config["training"]["scheduler_min_lr"]),
     )
     ema = ExponentialMovingAverage(model, float(config["training"]["ema_decay"]))
-    train_loader = DataLoader(
-        train_graphs,
+    workers = int(config["data"]["num_workers"])
+    loader_options = dict(
         batch_size=int(config["training"]["batch_size"]),
-        shuffle=True,
         collate_fn=collate_graphs,
-        num_workers=int(config["data"]["num_workers"]),
+        num_workers=workers,
+        # Do not fork the multithreaded JAX runtime on Linux.
+        multiprocessing_context="spawn" if backend == "jax" and workers else None,
     )
-    validation_loader = DataLoader(
-        validation_graphs,
-        batch_size=int(config["training"]["batch_size"]),
-        shuffle=False,
-        collate_fn=collate_graphs,
-        num_workers=int(config["data"]["num_workers"]),
-    )
+    train_loader = DataLoader(train_graphs, shuffle=True, **loader_options)
+    validation_loader = DataLoader(validation_graphs, shuffle=False, **loader_options)
     weights = {
         name: float(config["training"][name])
         for name in (
@@ -756,33 +786,36 @@ def train(config: Dict[str, object]) -> Path:
 
     best_path = output_dir / "best_model.pth"
     last_path = output_dir / "last_checkpoint.pth"
-    for epoch in range(start_epoch, int(config["training"]["epochs"])):
-        train_metrics = _run_epoch(
+    runner = None
+    if backend == "jax":
+        from .jax_backend.training import JAXRunner
+
+        runner = JAXRunner(model, optimizer, ema, config["training"])
+    print(f"Backend {backend} | {dtype} | {runner.device if runner else device}")
+
+    def run_epoch(loader, training, description=None):
+        if runner is not None:
+            return runner.epoch(loader, training, description)
+        return _run_epoch(
             model,
-            train_loader,
+            loader,
             device,
             weights,
             loss_type,
             magnetic_types,
             project_magnetic_force_components,
-            optimizer,
-            ema=ema,
+            optimizer if training else None,
+            ema=ema if training else None,
             gradient_clip_norm=float(config["training"]["gradient_clip_norm"]),
-            progress_description=f"Epoch {epoch + 1} [Train]",
+            progress_description=description,
         )
+
+    for epoch in range(start_epoch, int(config["training"]["epochs"])):
+        train_metrics = run_epoch(train_loader, True, f"Epoch {epoch + 1} [Train]")
         ema.store(model)
         ema.copy_to(model)
         try:
-            validation_metrics = _run_epoch(
-                model,
-                validation_loader,
-                device,
-                weights,
-                loss_type,
-                magnetic_types,
-                project_magnetic_force_components,
-                None,
-            )
+            validation_metrics = run_epoch(validation_loader, False)
             current_lr = float(optimizer.param_groups[0]["lr"])
             history["train"].append(train_metrics["total"])
             history["validation"].append(validation_metrics["total"])
