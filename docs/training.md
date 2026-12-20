@@ -97,6 +97,9 @@ converts all frames. Splitting happens only during training.
 - Set `training.backend` to `torch` (default) or `jax`. Override `training.dtype`
   with `--dtype float32` or `--dtype float64`. See [JAX and JAX-MD](jax-md.md)
   for matched precision and verification.
+- For JAX with [cuEquivariance](jax-md.md#cuequivariance), set
+  `training.tp_backend: cueq` or pass `--tp-backend cueq`. The
+  [two-layer example](../examples/synthetic/jax-2x32.yaml) uses this option.
 - Without `--output-dir`, training creates a timestamped subdirectory under
   `training.output_dir`. The default base is `results` next to the YAML.
 - For evaluation and export use `best_model.pth`, selected by validation loss with exponential

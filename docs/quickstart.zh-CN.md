@@ -88,7 +88,42 @@ export JAX_ENABLE_COMPILATION_CACHE=true
 
 短任务的编译时间可能超过计算时间。更换模型、精度、批次形状、运行环境或硬件都可能触发重新编译。比较速度时建议同时记录从启动到结束的总时间及预热后的单步耗时。
 
-[单张 RTX 4090 实测](jax-md.md#single-gpu-reference-run)中，16 原子周期铁的双精度 UVU 模型在预热后每步 NVE 快 15.21 倍。计入初始求力和编译，180 步耗时为主分支 13.46 秒、JAX 18.09 秒。独立运行 2,000 步时，16 原子和 128 原子的全程加速比分别为 5.11 倍和 2.51 倍。这里用 ASE 调用主分支的 PyTorch 势作为参照，未计入进程启动、模型加载和写盘时间。
+实测显存时，在启动 Python 前设置 `export XLA_PYTHON_CLIENT_PREALLOCATE=false`，让 JAX 按需申请显存。否则 `nvidia-smi` 中的占用可能主要来自预分配的内存池。
+
+### cuEquivariance 加速
+
+在能使用 GPU 的 JAX 环境中安装对应版本的 CUDA 算子。以下以 CUDA 12 为例，CUDA 13 环境将包名中的 `cu12` 换为 `cu13`。
+
+```sh
+python -m pip install -e ".[cueq]" "cuequivariance-ops-jax-cu12==0.14.1"
+python -m step evaluate --backend jax --tp-backend cueq --device cuda --verify-torch --model results/jax/best_model.pth --input examples/synthetic/test.extxyz
+```
+
+训练和评估加 `--backend jax --tp-backend cueq --device cuda`，MD 加 `--tp-backend cueq --device cuda`。JAX-SMD 可直接调用 `load_potential(path, symbols, displacement, tp_backend="cueq")`，加载一次后重复使用。JAX 默认使用原生张量积。切换至 cuEquivariance 可以沿用已有的 STEP v3 权重。FC 和 UVU 是两种模型结构，各自需要对应的检查点。
+
+[两层、32 通道的配置](../examples/synthetic/jax-2x32.yaml)使用默认的 FC（全连接张量积）。对每条允许的角动量耦合路径，FC 用 32 × 32 个随距离变化的权重混合通道。UVU 在边上用 32 个权重逐通道加权，邻居求和后再混合通道。要训练 UVU，可在训练命令中加 `--edge-tp uvu` 并指定新的输出目录。
+
+以下命令使用合成的 Fe₂ 数据验证流程。正式模拟请替换为经过验证的势。
+
+```sh
+export XLA_PYTHON_CLIENT_PREALLOCATE=false
+python -m step train --config examples/synthetic/jax-2x32.yaml --device cuda --output-dir results/fe-2x32
+python -m step evaluate --backend jax --tp-backend cueq --device cuda --verify-torch --model results/fe-2x32/best_model.pth --input examples/synthetic/test.extxyz
+python -m step md --tp-backend cueq --device cuda --model results/fe-2x32/best_model.pth --input examples/synthetic/test.extxyz --steps 100 --dt-fs 0.5 --temperature-K 300 --spin-rate 1.5 --output results/fe-2x32/spin.extxyz
+```
+
+### 性能对照
+
+在单张 RTX 4090 上，用相同权重和输入对照 PyTorch 主分支。两层 32 通道的 2000 原子 UVU 模型，双精度训练每次更新从 783.41 ms 降到 51.92 ms，进程显存峰值从 13,678 MiB 降到 3,036 MiB。固定磁矩 NVE 从 274.12 ms/步降到 17.88 ms/步，峰值从 12,476 MiB 降到 2,014 MiB。详见[训练和 MD 同卡实测](jax-md.md#training-and-md-timings-with-cuequivariance)及 [JAX-SMD 单次求值](jax-md.md#jax-smd-timings-with-cuequivariance)。
+
+两层 32 通道、2000 原子的周期 bcc Fe，各跑 4000 步双精度 NVE，步长 0.5 fs。舍去前 40 步后按平均耗时[折算单卡日步数](jax-md.md#projected-daily-throughput-for-2000-fe-atoms)。
+
+| 模型 | 固定磁矩 | 自旋进动（`--spin-rate 1.5`） |
+| --- | ---: | ---: |
+| UVU | 470.9 万步/天 | 120.7 万步/天 |
+| FC（默认） | 125.1 万步/天 | 28.8 万步/天 |
+
+固定磁矩时不更新自旋。开启进动后，每个原子步前后各推进 0.25 fs 自旋。测试使用随机权重，计入邻居表重建和逐步取回状态，未计入首次编译与写盘。真实势、温度和输出频率会影响吞吐量。
 
 ## LAMMPS 导出
 
