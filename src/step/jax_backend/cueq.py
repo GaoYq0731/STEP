@@ -37,6 +37,9 @@ def edge_pairs(dst, src, shifts, nodes, capacity):
 def dense_rows(dst, nodes, capacity):
     """Use one row per receiver if all real edges fit the current bucket."""
     width = (capacity + nodes - 1) // nodes
+    # Keep one compiled shape as a few receivers gain neighbors inside the skin.
+    if width >= 16:
+        width = ((width + 15) // 16) * 16
     counts = np.bincount(dst, minlength=nodes)
     if capacity < nodes or counts.max() > width:
         return None

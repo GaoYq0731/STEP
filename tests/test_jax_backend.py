@@ -399,6 +399,21 @@ def test_cueq_edge_layouts():
     rows = dense_rows(dst, 4, 7)
     np.testing.assert_array_equal(rows, [[1, -1], [3, -1], [-1, -1], [0, 2]])
     assert dense_rows(dst, 4, 4) is None
+
+    # Fluctuating neighbor counts can exceed the mean edge capacity per
+    # atom. Keep the same shape until a row actually outgrows its bucket.
+    for degree in (58, 75, 80, 81):
+        counts = [degree, 58, 60, 55]
+        dst = np.random.default_rng(42).permutation(np.repeat(np.arange(4), counts))
+        rows = dense_rows(dst, 4, 260)
+        if degree > 80:
+            assert rows is None
+            continue
+        assert rows.shape == (4, 80)
+        for i, row in enumerate(rows):
+            np.testing.assert_array_equal(row[: counts[i]], np.flatnonzero(dst == i))
+            assert (row[counts[i] :] == -1).all()
+
     # Reciprocal atom indices alone do not guarantee reciprocal image shifts.
     dst, src = np.array([0, 1]), np.array([1, 0])
     shifts = np.array([[1, 0, 0], [-1, 0, 0]])

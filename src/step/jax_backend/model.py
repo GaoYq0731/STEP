@@ -370,7 +370,9 @@ class JAXModel:
         if rows is not None:
             # Pack vectors and indices once so every FC layer can use batched
             # matrix products without reordering large intermediate arrays.
-            take = jnp.maximum(rows, 0)
+            # Source gradients of masked slots are zero, but their scatter
+            # updates still run. Keep these local to the same neighbor row.
+            take = jnp.where(rows >= 0, rows, jnp.maximum(rows[:, :1], 0))
             edges = edges[:, take]
             vec = vec[take.ravel()]
             valid = rows.ravel() >= 0
