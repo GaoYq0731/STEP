@@ -37,11 +37,15 @@ def edge_pairs(dst, src, shifts, nodes, capacity):
 def dense_rows(dst, nodes, capacity):
     """Use one row per receiver if all real edges fit the current bucket."""
     width = (capacity + nodes - 1) // nodes
-    # Keep one compiled shape as a few receivers gain neighbors inside the skin.
+    counts = np.bincount(dst, minlength=nodes)
+    peak = counts.max()
+    # Allow one extra bucket for local density fluctuations. Very uneven
+    # graphs use multiple blocks per receiver instead of padding every row.
     if width >= 16:
         width = ((width + 15) // 16) * 16
-    counts = np.bincount(dst, minlength=nodes)
-    if capacity < nodes or counts.max() > width:
+        if peak > width:
+            width += 16
+    if capacity < nodes or peak > width:
         return None
     cols = np.arange(width)
     slots = (counts.cumsum() - counts)[:, None] + cols
@@ -77,13 +81,17 @@ def _fc_reduce(angular, radial, kernel, dst, nodes, paths):
     first contraction once per atom or sum partial contractions by atom
     when arbitrary degrees require multiple blocks per receiver.
     """
+    total = None
     if dst.ndim == 2:
         # Edges are in contiguous rows. Masked radial weights are exactly zero.
         a = angular.reshape(*dst.shape, -1)
         h = radial.reshape(*dst.shape, -1)
-        moments = jnp.einsum("bes,ber->bsr", a, h[:, :, :-1])
-        total = jnp.einsum("bes,be->bs", a, h[:, :, -1])
-        kernel, bias = kernel[:, :-1], kernel[:, -1]
+        # Keep the double-precision matrix products at the hidden width.
+        # FP32 is faster with the bias folded into the same contraction.
+        if h.dtype == jnp.float64:
+            total = jnp.einsum("bes,be->bs", a, h[:, :, -1])
+            h, kernel, bias = h[:, :, :-1], kernel[:, :-1], kernel[:, -1]
+        moments = jnp.einsum("bes,ber->bsr", a, h)
     else:
         rows = _edge_blocks(dst, nodes)
         take = jnp.maximum(rows, 0)
@@ -95,7 +103,7 @@ def _fc_reduce(angular, radial, kernel, dst, nodes, paths):
         projection = kernel[part].reshape(u, w, kernel.shape[1])
         block = moments[:, region].reshape(nodes, dim, u, kernel.shape[1])
         y = jnp.einsum("bkur,uwr->bwk", block, projection)
-        if dst.ndim == 2:
+        if total is not None:
             shift = total[:, region].reshape(nodes, dim, u)
             y += jnp.einsum("bku,uw->bwk", shift, bias[part].reshape(u, w))
         result.append(y)

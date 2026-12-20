@@ -402,14 +402,14 @@ def test_cueq_edge_layouts():
 
     # Fluctuating neighbor counts can exceed the mean edge capacity per
     # atom. Keep the same shape until a row actually outgrows its bucket.
-    for degree in (58, 75, 80, 81):
-        counts = [degree, 58, 60, 55]
+    for degree in (58, 75, 80, 81, 96, 97):
+        counts = [degree, 51, 52, 55]
         dst = np.random.default_rng(42).permutation(np.repeat(np.arange(4), counts))
         rows = dense_rows(dst, 4, 260)
-        if degree > 80:
+        if degree > 96:
             assert rows is None
             continue
-        assert rows.shape == (4, 80)
+        assert rows.shape == (4, 80 if degree <= 80 else 96)
         for i, row in enumerate(rows):
             np.testing.assert_array_equal(row[: counts[i]], np.flatnonzero(dst == i))
             assert (row[counts[i] :] == -1).all()
@@ -420,6 +420,45 @@ def test_cueq_edge_layouts():
     np.testing.assert_array_equal(edge_pairs(dst, src, shifts, 3, 3), [[0, 2], [1, 2]])
     shifts[1, 0] = 1
     assert edge_pairs(dst, src, shifts, 3, 3) is None
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_cueq_fc_radial_bias(dtype):
+    """A cutoff-scaled bias contributes to both values and mixed derivatives."""
+    from step.jax_backend.cueq import _fc_reduce
+
+    jax.config.update("jax_enable_x64", True)
+    rng = np.random.default_rng(42)
+    n, width, dim, u, w = 3, 5, 3, 4, 2
+    dst = jax.numpy.broadcast_to(jax.numpy.arange(n)[:, None], (n, width))
+    paths = [(slice(None), slice(None), dim, u, w)]
+    x = rng.normal(0, 0.1, (n * width, dim * u)).astype(dtype)
+    h = rng.normal(0, 0.1, (n * width, 33)).astype(dtype)
+    h[:, -1] = rng.uniform(0, 1, n * width)
+    h[-width:] = 0
+    kernel = rng.normal(0, 0.1, (u * w, 33)).astype(dtype)
+
+    def direct(a, h, k):
+        weights = (h @ k.T).reshape(n, width, u, w)
+        return jax.numpy.einsum("beku,beuw->bwk", a.reshape(n, width, dim, u), weights)
+
+    def grouped(a, h, k):
+        return _fc_reduce(a, h, k, dst, n, paths)[0]
+
+    def derivatives(fn):
+        def loss(k):
+            g = jax.grad(lambda a: (fn(a, h, k) ** 2).sum())(x)
+            return (g**2).sum()
+
+        return fn(x, h, kernel), jax.grad(loss)(kernel)
+
+    with jax.default_matmul_precision("highest"):
+        expected = derivatives(direct)
+        actual = derivatives(grouped)
+    tol = 128 * np.finfo(dtype).eps
+    for value, reference in zip(actual, expected, strict=True):
+        assert value.dtype == reference.dtype == dtype
+        np.testing.assert_allclose(value, reference, rtol=tol, atol=tol)
 
 
 def test_cueq_fc_edge_blocks():
