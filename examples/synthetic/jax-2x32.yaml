@@ -1,0 +1,22 @@
+# Two-epoch workflow check on the supplied Fe pairs. Use a validated dataset for MD.
+elements: [Fe]
+magnetic_elements: [Fe]
+model:
+  num_layers: 2
+  num_features: 32
+  radial_hidden_dims: [32]
+  readout_hidden_dims: [32]
+  cutoff: 5.0
+  edge_tp: fc
+data:
+  input_path: train.extxyz
+  processed_dir: graphs/jax-2x32
+training:
+  backend: jax
+  tp_backend: cueq
+  dtype: float64
+  device: auto
+  batch_size: 4
+  epochs: 2
+  validation_fraction: 0.2
+  output_dir: results/jax-2x32
