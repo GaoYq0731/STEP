@@ -20,6 +20,7 @@ pytest.importorskip("jax_md")
 
 from step.jax_backend import md  # noqa: E402
 from step.jax_backend.md import run_md  # noqa: E402
+from step.jax_smd import SpinSIB  # noqa: E402
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "synthetic"
 
@@ -245,6 +246,29 @@ def test_md_rejects_invalid_input(system):
         next(run_md(model, config, atoms, steps=1, ensemble="nvt"))
     with pytest.raises(ValueError, match="dt_fs"):
         next(run_md(model, config, atoms, steps=1, dt_fs=0))
+    bath = SpinSIB(300, 0.05, 235.75)
+    with pytest.raises(ValueError, match="either"):
+        next(run_md(model, config, atoms, steps=1, spin_rate=1.5, spin_bath=bath))
+    with pytest.raises(ValueError, match="spin_seed"):
+        next(run_md(model, config, atoms, steps=1, spin_seed=1))
+    with pytest.raises(ValueError, match="frozen"):
+        next(run_md(model, config, atoms, steps=1, freeze_lattice=True))
+    with pytest.raises(ValueError, match="frozen"):
+        next(
+            run_md(
+                model,
+                config,
+                atoms,
+                steps=1,
+                freeze_lattice=True,
+                spin_bath=bath,
+                ensemble="nvt",
+                temperature_K=300,
+            )
+        )
+    atoms.arrays["magnetic_moment"][:] = 0
+    with pytest.raises(ValueError, match="nonzero"):
+        next(run_md(model, config, atoms, steps=1, spin_bath=bath))
     atoms.set_array("magnetic_moment", None)
     with pytest.raises(ValueError, match="magnetic_moment"):
         next(run_md(model, config, atoms, steps=1))
@@ -413,6 +437,227 @@ def test_spin_lattice_step_against_torch(system, tp_backend):
             spin_half()
         for key in ("positions", "momenta", "magnetic_moment"):
             np.testing.assert_allclose(frame.arrays[key], ref.arrays[key], rtol=5e-15, atol=5e-15)
+
+
+def _sib_reference(model, atoms, bath, dt_fs, normal):
+    """FIX-SIB half-step via explicit 3x3 linear solves and PyTorch fields."""
+    h = dt_fs / 2000
+    hbar = 4.135667403e-3 / (2 * np.pi)
+    kT = 8.617343e-5 * bath.temperature_K
+    alpha = bath.alpha_t
+    gamma = bath.gamma_L or 0
+    active = atoms.numbers == 26
+    vectors = atoms.arrays["magnetic_moment"]
+    m = np.linalg.norm(vectors[active], axis=1, keepdims=True)
+    s = vectors[active] / m
+    sigma = np.sqrt(2 * alpha * (1 + alpha**2) * kT / (hbar * h))
+
+    def solve(direction, magnitude, force):
+        omega = magnitude * force / hbar
+        omega -= alpha * np.cross(omega, direction)
+        theta = h * (omega + sigma * normal[active, :3]) / (1 + alpha**2)
+        skew = np.cross(theta[:, None, :], np.eye(3)).transpose(0, 2, 1)
+        rhs = (np.eye(3) + skew / 2) @ s[:, :, None]
+        result = np.linalg.solve(np.eye(3) - skew / 2, rhs)[:, :, 0]
+        return result / np.linalg.norm(result, axis=1, keepdims=True)
+
+    force = _reference(model, atoms)["magnetic_forces"][active]
+    parallel = np.sum(s * force, axis=1, keepdims=True)
+    trial = m + gamma * h * parallel
+    midpoint = (s + solve(s, m, force)) / 2
+    vectors[active] = trial * midpoint
+    mid_force = _reference(model, atoms)["magnetic_forces"][active]
+    if gamma:
+        axis = midpoint / np.linalg.norm(midpoint, axis=1, keepdims=True)
+        m += gamma * h / 2 * (parallel + np.sum(axis * mid_force, axis=1, keepdims=True))
+        m += np.sqrt(2 * gamma * kT * h) * normal[active, 3:4]
+    assert np.min([trial, m]) > 0  # Reflection is tested separately.
+    vectors[active] = m * solve(midpoint, trial, mid_force)
+
+
+@pytest.mark.parametrize(
+    "system,tp_backend,bath_params",
+    [
+        ("fc", "native", (300, 0.05, 235.75)),
+        ("uvu", "native", (0, 0.1, 200)),
+        ("fc", "cueq", (280, 0.08)),
+        ("uvu", "cueq", (300, 0.05, 235.75)),
+    ],
+    indirect=["system"],
+)
+def test_sib_trajectory_against_torch(system, tp_backend, bath_params):
+    import jax
+
+    if tp_backend == "cueq":
+        pytest.importorskip("cuequivariance_jax")
+    bath = SpinSIB(*bath_params)
+    model, config, atoms = system
+    # Even nonzero moments on a nonmagnetic type must not receive bath noise.
+    atoms.arrays["magnetic_moment"][1] = [0.2, 0.3, -0.5]
+    ref = atoms.copy()
+    dt_fs = 0.5
+    dt = dt_fs * units.fs
+    frames = run_md(
+        model,
+        config,
+        atoms,
+        steps=6,
+        dt_fs=dt_fs,
+        skin=0,
+        spin_bath=bath,
+        spin_seed=12345,
+        tp_backend=tp_backend,
+    )
+    errors = {}
+    for step, frame in enumerate(frames):
+        if not step:
+            key = jax.random.fold_in(jax.random.PRNGKey(12345), 2)
+        else:
+            key, sample = jax.random.split(key)
+            noise = np.asarray(
+                jax.random.normal(sample, (2, len(atoms), bath.noise_width), dtype=np.float64)
+            )
+            p = ref.get_momenta() + dt / 2 * _reference(model, ref)["forces"]
+            _sib_reference(model, ref, bath, dt_fs, noise[0])
+            ref.positions += dt * p / ref.get_masses()[:, None]
+            _sib_reference(model, ref, bath, dt_fs, noise[1])
+            ref.set_momenta(p + dt / 2 * _reference(model, ref)["forces"])
+        expected = _reference(model, ref)
+        values = {
+            "position": (frame.positions, ref.positions),
+            "momentum": (frame.get_momenta(), ref.get_momenta()),
+            "moments": (frame.arrays["magnetic_moment"], ref.arrays["magnetic_moment"]),
+            "energy": (frame.get_potential_energy(), expected["energy"][0]),
+            "forces": (frame.get_forces(), expected["forces"]),
+            "magnetic_forces": (frame.arrays["magnetic_force"], expected["magnetic_forces"]),
+            "virial": (frame.info["virial"], expected["virial"][0]),
+        }
+        for name, (actual, target) in values.items():
+            np.testing.assert_allclose(actual, target, rtol=5e-15, atol=5e-15, err_msg=name)
+            errors[name] = max(errors.get(name, 0), float(np.max(np.abs(actual - target))))
+    assert step == 6
+    print("SIB trajectory max abs", errors)
+
+
+def test_sib_lammps_half_step():
+    """Replay site 1 from spin/step + glangevin/spin/sib, Spin-MLIPs a86c14c."""
+    # LAMMPS stable_2Aug2023_update3, metal units, 5 Fe sites, RanMars seed 12345.
+    # Recording both raw fields isolates the integrator from FP32 model inference.
+    m = np.array([[1.25, 1.4300000000000002, 0.93]])
+    field = np.array([[0.004575137048959732, 0.005233188159763813, 0.003425183705985546]])
+    noise = np.array(
+        [[-0.22060725448637514, -0.473224025462307, 1.175174027117459, 0.029170877343962863]]
+    )
+
+    def field_fn(trial):
+        expected = [[1.2165399785079112, 1.4558619760068754, 0.9343023126823233]]
+        np.testing.assert_allclose(trial, expected, rtol=0, atol=2e-15)
+        return np.array([[0.004452803172171116, 0.005327997729182243, 0.003440783591940999]])
+
+    result = SpinSIB(300, 0.05, 235.75).half_step(m, field, field_fn, 0.5, noise)
+    expected = [[1.183762407389505, 1.4826504112355066, 0.9388829618411497]]
+    assert result.dtype == np.float64
+    np.testing.assert_allclose(result, expected, rtol=0, atol=2e-15)
+
+
+def test_sib_independent_baths(system):
+    model, config, atoms = system
+    # Remove physical spin-lattice coupling so the only differences come from the RNG.
+    model.energy_scale.zero_()
+
+    def evolve(seed, spin_seed):
+        frames = run_md(
+            model,
+            config,
+            atoms,
+            steps=3,
+            every=3,
+            dt_fs=0.5,
+            ensemble="nvt",
+            temperature_K=100,
+            spin_bath=SpinSIB(350, 0.05, 235.75),
+            seed=seed,
+            spin_seed=spin_seed,
+        )
+        return list(frames)[-1]
+
+    original = evolve(7, None)
+    lattice = evolve(8, 7)
+    spins = evolve(7, 8)
+    np.testing.assert_array_equal(original.get_momenta(), spins.get_momenta())
+    assert not np.array_equal(original.get_momenta(), lattice.get_momenta())
+    key = "magnetic_moment"
+    np.testing.assert_array_equal(original.arrays[key], lattice.arrays[key])
+    assert not np.array_equal(original.arrays[key], spins.arrays[key])
+
+
+def test_sib_reflection_and_zero_moments():
+    moments = np.array([[0.2, 0, 0], [0, 0, 0], [0, 0, 1e-14], [0.6, 0.8, 0]])
+    field = np.array([[-2.0, 0, 0], [1.0, 2, 3], [0.0, 0, 0], [0.0, 1, 0]])
+    mask = np.array([True, True, True, False])
+    trial = []
+
+    def field_fn(vectors):
+        trial.append(np.asarray(vectors))
+        return field
+
+    result = SpinSIB(0, 0, 1000).half_step(moments, field, field_fn, 1.0, magnetic_mask=mask)
+    expected = moments.copy()
+    expected[0, 0] = 0.8 + 1e-10
+    expected[2, 2] = 1e-10
+    for actual in (trial[0], result):
+        np.testing.assert_allclose(actual, expected, rtol=5e-15, atol=0)
+
+
+def test_sib_invalid_parameters():
+    for args in [(-1, 0), (0, -0.01), (0, 0, 0), (np.nan, 0), (300, np.inf), (0, 0, np.inf)]:
+        with pytest.raises(ValueError):
+            SpinSIB(*args)
+    m = np.ones((2, 3))
+    bath = SpinSIB(300, 0.05, 235.75)
+    with pytest.raises(ValueError, match="dt_fs"):
+        bath.half_step(m, m, lambda v: v, -1.0)
+    with pytest.raises(ValueError, match="noise"):
+        bath.half_step(m, m, lambda v: v, 1.0)
+    with pytest.raises(ValueError, match="noise"):
+        bath.half_step(m, m, lambda v: v, 1.0, noise=m)
+    args = "md --model unused.pth --input unused.xyz --output out.xyz --steps 2".split()
+    with pytest.raises(SystemExit):
+        main(args + ["--spin-rate", "1.5", "--spin-langevin", "300", "0.05"])
+
+
+@pytest.mark.parametrize("frozen", [False, True])
+def test_sib_cli(system, tmp_path, frozen):
+    model, config, atoms = system
+    source = tmp_path / "input.extxyz"
+    model_path = tmp_path / "model.pth"
+    output = tmp_path / "output.extxyz"
+    save_checkpoint(model_path, model, config, 1, 0.0)
+    ase.io.write(source, atoms)
+    args = ["md", "--model", str(model_path), "--input", str(source), "--output", str(output)]
+    args += ["--steps", "120", "--dt-fs", "0.5", "--every", "100", "--spin-seed", "42"]
+    if frozen:
+        args += ["--spin-glangevin", "300", "0.05", "235.75", "--freeze-lattice"]
+    else:
+        args += ["--spin-langevin", "300", "0.05", "--ensemble", "nvt", "--temperature-K", "100"]
+    main(args)
+    frames = ase.io.read(output, index=":")
+    assert [a.info["step"] for a in frames] == [0, 100, 120]
+    for frame in frames:
+        assert frame.info["spin_bath_temperature_K"] == 300
+        assert frame.info["temperature_K"] == pytest.approx(frame.get_temperature())
+        if frozen:
+            np.testing.assert_array_equal(frame.positions, atoms.positions)
+            np.testing.assert_array_equal(frame.get_momenta(), atoms.get_momenta())
+    start, end = [frame.arrays["magnetic_moment"] for frame in (frames[0], frames[-1])]
+    np.testing.assert_array_equal(start[1], end[1])
+    assert np.max(np.abs(start - end)) > 1e-4
+    change = np.linalg.norm(start, axis=1) - np.linalg.norm(end, axis=1)
+    if frozen:
+        assert np.max(np.abs(change)) > 1e-4
+    else:
+        np.testing.assert_allclose(change, 0, atol=5e-15)
+        assert not np.array_equal(frames[-1].positions, atoms.positions)
 
 
 def test_md_promotes_legacy_weights_without_mutating_source(system):

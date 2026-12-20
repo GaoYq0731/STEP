@@ -84,7 +84,9 @@ For GPU acceleration, install [cuEquivariance](docs/jax-md.md#cuequivariance)
 and pass `--tp-backend cueq` on the CLI or `tp_backend="cueq"` to `load_potential`.
 The [two-layer example](examples/synthetic/jax-2x32.yaml) uses 32 channels.
 See the [JAX guide](docs/jax-md.md) for graph precision, backend comparisons,
-NVE, Langevin NVT, optional spin precession and the JAX-MD energy function.
+NVE, Langevin NVT, spin precession and the JAX-MD energy function.
+The [SIB spin thermostats](docs/jax-md.md#sib-spin-thermostats) support both
+fixed and fluctuating moment lengths, with an independent lattice temperature.
 
 ### LAMMPS export
 

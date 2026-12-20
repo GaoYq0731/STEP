@@ -75,6 +75,27 @@ python -m pytest -q -s tests/test_jax_backend.py tests/test_jax_md.py
 
 MD 默认读取第一帧，无需能量和力标签。默认固定晶胞、固定磁矩，采用双精度 NVE 积分。有初始动量时会保留，否则按 `--temperature-K` 采样，未指定温度时从静止开始。加 `--ensemble nvt --temperature-K 300 --friction 0.01` 可使用 Langevin 温控，摩擦系数单位为 fs⁻¹。`--spin-rate` 可设置磁矩进动方程 `dM/dt = γ M × F_m` 的有符号系数 γ，单位为 μB/(eV fs)。请根据体系确定系数并检查步长收敛性。详见 [JAX-MD 接口与数值验证](jax-md.md)。
 
+### 自旋温控与变磁矩
+
+以下两个选项对应 [Spin-MLIPs 的 LAMMPS FIX-SIB](https://github.com/luowh35/spin-mlips/tree/a86c14c43062b4d6200e4efdcb10b8fb0891b799/interface/FIX-SIB)。它们和 `--spin-rate` 三选一。
+
+| 选项示例 | LAMMPS 接口 | 磁矩更新 |
+| --- | --- | --- |
+| `--spin-langevin 300 0.05` | `langevin/spin/sib` | 进动、横向阻尼和随机热浴，保持模长 |
+| `--spin-glangevin 300 0.05 235.75` | `glangevin/spin/sib` | 另加纵向漂移和噪声，模长也可变化 |
+
+参数依次为自旋热浴温度（K）、无量纲横向阻尼 `alpha_t` 和纵向迁移率 `gamma_L`（μB²/(eV·ps)，在 LAMMPS 接口中简写为 1/(eV·ps)）。0 K 时保留阻尼，关闭噪声。数值仅作示例。
+
+```sh
+python -m step md --model results/jax/best_model.pth --input examples/synthetic/test.extxyz \
+  --steps 100 --dt-fs 0.5 --ensemble nvt --temperature-K 300 --seed 7 \
+  --spin-glangevin 300 0.05 235.75 --spin-seed 12345 --output results/jax/variable.extxyz
+```
+
+- 晶格与自旋可以设不同温度。只演化自旋时，去掉 `--ensemble nvt --temperature-K 300` 并加 `--freeze-lattice`。轨迹中的 `temperature_K` 是晶格动能温度，`spin_bath_temperature_K` 记录自旋热浴设定值。
+- 每个原子步前后各推进半步自旋。每个半步的预测和校正共用横向噪声，纵向噪声只加一次。省略 `--spin-seed` 时，程序从 `--seed` 派生独立随机数流。JAX 和 LAMMPS 使用不同随机数生成器，相同种子会产生不同轨迹。
+- 请为要演化的磁性原子提供非零初始磁矩。零向量和非磁元素保持原值。变磁矩使用完整的 `−∂E/∂M`，请检查势在目标模长范围内的纵向力，并减小步长检查模长分布是否收敛。自定义积分可用 [`step.jax_smd.SpinSIB`](jax-md.md#sib-spin-thermostats)。
+
 ### GPU 与编译缓存
 
 示例配置指定了 CPU。使用支持 CUDA 的 JAX 环境时，给训练、评估或 MD 命令加 `--device cuda`。首次运行会针对输入形状编译。若在同一环境重复运行相同形状的任务，可以在启动程序前设置私有目录来复用编译缓存。
@@ -124,6 +145,8 @@ python -m step md --tp-backend cueq --device cuda --model results/fe-2x32/best_m
 | FC（默认） | 125.1 万步/天 | 28.8 万步/天 |
 
 固定磁矩时不更新自旋。开启进动后，每个原子步前后各推进 0.25 fs 自旋。测试使用随机权重，计入邻居表重建和逐步取回状态，未计入首次编译与写盘。真实势、温度和输出频率会影响吞吐量。
+
+同一体系单独测试变磁矩模式 `--spin-glangevin 300 0.05 235.75`，每种模型跑 1000 步，舍去前 40 步后，UVU 约 **182.3 万步/天**，FC 约 **42.7 万步/天**。前 4 步与使用相同噪声和主分支 PyTorch 磁力的独立积分对照，磁矩分量最大绝对差为 3.11×10⁻¹⁵ μB。
 
 ## LAMMPS 导出
 

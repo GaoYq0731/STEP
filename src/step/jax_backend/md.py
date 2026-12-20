@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from functools import partial
 from pathlib import Path
 
 import ase.io
@@ -18,6 +19,7 @@ from scipy.spatial import cKDTree
 
 from ..training import load_model_and_config
 from .model import JAXModel, device_for
+from .sib import SpinSIB, _rotate
 
 
 def type_indices(reference, elements, symbols):
@@ -141,15 +143,15 @@ def _rebuild(position, reference, skin):
     return jnp.any(jnp.sum((position - reference) ** 2, axis=1) >= (0.5 * skin) ** 2)
 
 
-def _rotate(moments, field, angle_scale):
-    # Cayley rotation for dM/dt = rate * M cross (-dE/dM). Zero moments and
-    # nonmagnetic sites remain unchanged without normalizing small vectors.
-    v = (0.5 * angle_scale) * field
-    cross = jnp.cross(moments, v)
-    return moments + 2 * (cross + jnp.cross(cross, v)) / (1 + (v * v).sum(-1, keepdims=True))
+@partial(jax.jit, static_argnums=(1, 2))
+def _spin_noise(key, n, width):
+    """Draw independent noise for the two spin half-steps."""
+    key, sample = jax.random.split(key)
+    first, second = jax.random.normal(sample, (2, n, width), dtype=jnp.float64)
+    return key, first, second
 
 
-def _integrator(model, dt_fs, kT, friction, spin_rate):
+def _integrator(model, dt_fs, kT, friction, spin_rate, spin_bath):
     _, shift = space.free()
     dt = dt_fs * units.fs
 
@@ -158,11 +160,27 @@ def _integrator(model, dt_fs, kT, friction, spin_rate):
         return model.predict(params, dict(graph, pos=position, magmoms=moments))
 
     @jax.jit
-    def spin_half(params, graph, position, moments, field):
+    def magnetic_field(params, graph, position, moments):
+        return predict(params, graph, position, moments)["magnetic_forces"]
+
+    @jax.jit
+    def spin_half(params, graph, position, moments, field, noise=None):
+        def field_fn(m):
+            return magnetic_field(params, graph, position, m)
+
+        if spin_bath is not None:
+            return spin_bath.half_step(
+                moments,
+                field,
+                field_fn,
+                dt_fs,
+                noise,
+                magnetic_mask=model.magnetic_mask(graph["numbers"]),
+                fixed_lengths=graph.get("spin_lengths"),
+            )
         scale = 0.5 * spin_rate * dt_fs
         mid = _rotate(moments, field, 0.5 * scale)
-        mid_field = predict(params, graph, position, mid)["magnetic_forces"]
-        return _rotate(moments, mid_field, scale)
+        return _rotate(moments, field_fn(mid), scale)
 
     @jax.jit
     def drift(state):
@@ -179,10 +197,10 @@ def _integrator(model, dt_fs, kT, friction, spin_rate):
     def finish(state, force):
         return simulate.momentum_step(state.set(force=force), dt / 2)
 
-    return predict, spin_half, drift, finish
+    return predict, magnetic_field, spin_half, drift, finish
 
 
-def _frame(atoms, state, moments, pred, step, dt_fs, moment_key, force_key):
+def _frame(atoms, state, moments, pred, step, dt_fs, moment_key, force_key, spin_bath):
     position, momentum, mag, result = jax.device_get(
         (state.position, state.momentum, moments, pred)
     )
@@ -207,6 +225,8 @@ def _frame(atoms, state, moments, pred, step, dt_fs, moment_key, force_key):
         temperature_K=frame.get_temperature(),
         virial=result["virial"][0],
     )
+    if spin_bath is not None:
+        frame.info["spin_bath_temperature_K"] = spin_bath.temperature_K
     if not np.isfinite(ke + energy) or not all(
         np.isfinite(x).all() for x in (position, mag, *result.values())
     ):
@@ -228,6 +248,9 @@ def run_md(
     seed=0,
     skin=0.5,
     spin_rate=0.0,
+    spin_bath: SpinSIB | None = None,
+    spin_seed=None,
+    freeze_lattice=False,
     device="auto",
     moment_key=None,
     tp_backend="native",
@@ -237,7 +260,9 @@ def run_md(
     Time is in fs, energy in eV, lengths in Å, masses in u and moments in μB.
     Input momenta use ASE units and take precedence over thermal initialization.
     The friction is in inverse fs. A nonzero spin_rate (μB/eV/fs) enables a
-    midpoint precession half-step before and after each atomic step.
+    midpoint precession half-step before and after each atomic step. Supply
+    a SpinSIB bath instead for FIX-SIB dynamics. The lattice and spin baths
+    have independent random streams. freeze_lattice holds R and P fixed.
     """
     if not len(atoms) or atoms.constraints:
         raise ValueError("MD requires a nonempty, unconstrained structure")
@@ -249,6 +274,15 @@ def run_md(
         raise ValueError("NVT requires a temperature and positive friction")
     if temperature_K is not None and temperature_K < 0:
         raise ValueError("temperature_K must be nonnegative")
+    if spin_bath is not None and spin_rate:
+        raise ValueError("Choose either spin_rate or spin_bath")
+    if spin_seed is not None and spin_bath is None:
+        raise ValueError("spin_seed requires a spin bath")
+    if freeze_lattice:
+        if ensemble != "nve" or temperature_K:
+            raise ValueError("A frozen lattice cannot use a lattice thermostat or temperature")
+        if spin_bath is None and not spin_rate:
+            raise ValueError("A frozen lattice requires spin dynamics")
     if not np.isfinite([dt_fs, skin, spin_rate, friction, temperature_K or 0]).all():
         raise ValueError("MD options must be finite")
     if not np.isfinite(atoms.positions).all() or not np.isfinite(atoms.cell.array).all():
@@ -277,13 +311,17 @@ def run_md(
         initial = np.zeros_like(atoms.positions)
     if initial is None or initial.shape != (len(atoms), 3) or not np.isfinite(initial).all():
         raise ValueError(f"Expected finite {moment_key} vectors with shape (N, 3)")
+    if spin_bath is not None:
+        magnetic = np.isin(numbers, reference.embedding.magnetic_type_indices.tolist())
+        if not np.any(initial[magnetic]):
+            raise ValueError("A spin bath needs at least one nonzero magnetic moment")
 
     device = device_for(device)
     model, params = JAXModel.from_torch(reference, device, double=True, tp_backend=tp_backend)
     atoms = atoms.copy()
     kT = (temperature_K or 0) * units.kB
-    predict, spin_half, drift, finish = _integrator(
-        model, dt_fs, kT, friction if ensemble == "nvt" else None, spin_rate
+    predict, magnetic_field, spin_half, drift, finish = _integrator(
+        model, dt_fs, kT, friction if ensemble == "nvt" else None, spin_rate, spin_bath
     )
     position, mag, masses, momentum = jax.device_put(
         (
@@ -304,32 +342,50 @@ def run_md(
     )
     radius = model.cutoff + skin
     origin = position
+    if spin_bath is not None and spin_bath.gamma_L is None:
+        graph["spin_lengths"] = jnp.linalg.norm(mag, axis=1)
     graph.update(_neighbors(atoms, position, radius, device, model))
     pred = predict(params, graph, position, mag)
     key, thermal_key = jax.random.split(jax.device_put(jax.random.PRNGKey(seed), device))
+    spin_key = None
+    if spin_bath is not None and spin_bath.temperature_K:
+        # Reserve a separate stream even when the two seeds are equal.
+        base = jax.random.PRNGKey(seed if spin_seed is None else spin_seed)
+        spin_key = jax.random.fold_in(jax.device_put(base, device), 2)
     args = (position, momentum, pred["forces"], masses)
     state = simulate.NVEState(*args) if ensemble == "nve" else simulate.NVTLangevinState(*args, key)
     if not atoms.has("momenta") and kT:
         state = simulate.initialize_momenta(state, thermal_key, kT)
 
-    yield _frame(atoms, state, mag, pred, 0, dt_fs, moment_key, force_key)
+    yield _frame(atoms, state, mag, pred, 0, dt_fs, moment_key, force_key, spin_bath)
     for step in range(1, steps + 1):
-        if spin_rate:
-            mag = spin_half(params, graph, state.position, mag, pred["magnetic_forces"])
-            state = state.set(force=predict(params, graph, state.position, mag)["forces"])
-        state = drift(state)
-        if bool(_rebuild(state.position, origin, skin)):
-            origin = state.position
-            capacity = graph["edge_index"].shape[1]
-            graph.update(_neighbors(atoms, origin, radius, device, model, capacity))
+        first = second = None
+        if spin_key is not None:
+            spin_key, first, second = _spin_noise(spin_key, len(atoms), spin_bath.noise_width)
+        if spin_rate or spin_bath is not None:
+            mag = spin_half(params, graph, state.position, mag, pred["magnetic_forces"], first)
+        if not freeze_lattice:
+            # FIX-SIB kicks with the old endpoint force. The legacy precession
+            # scheme uses the spins after the first half-step for both kicks.
+            if spin_rate:
+                state = state.set(force=predict(params, graph, state.position, mag)["forces"])
+            state = drift(state)
+            if bool(_rebuild(state.position, origin, skin)):
+                origin = state.position
+                capacity = graph["edge_index"].shape[1]
+                graph.update(_neighbors(atoms, origin, radius, device, model, capacity))
+        if spin_bath is not None:
+            field = magnetic_field(params, graph, state.position, mag)
+            mag = spin_half(params, graph, state.position, mag, field, second)
         pred = predict(params, graph, state.position, mag)
-        state = finish(state, pred["forces"])
+        if not freeze_lattice:
+            state = finish(state, pred["forces"])
         if spin_rate:
             mag = spin_half(params, graph, state.position, mag, pred["magnetic_forces"])
             pred = predict(params, graph, state.position, mag)
             state = state.set(force=pred["forces"])
         if step % every == 0 or step == steps:
-            yield _frame(atoms, state, mag, pred, step, dt_fs, moment_key, force_key)
+            yield _frame(atoms, state, mag, pred, step, dt_fs, moment_key, force_key, spin_bath)
 
 
 def _write_frame(handle, frame):
@@ -359,14 +415,35 @@ def main(argv=None):
     parser.add_argument("--every", type=int, default=1, help="save every N steps")
     parser.add_argument("--ensemble", choices=("nve", "nvt"), default="nve")
     parser.add_argument(
-        "--temperature-K", type=float, help="initial temperature and NVT target in K"
+        "--temperature-K",
+        type=float,
+        help="initial lattice temperature and lattice NVT target in K",
     )
     parser.add_argument(
         "--friction", type=float, default=0.01, help="NVT Langevin friction in 1/fs"
     )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--skin", type=float, default=0.5, help="neighbor skin in Angstrom")
-    parser.add_argument("--spin-rate", type=float, default=0, help="precession rate in muB/(eV fs)")
+    spin = parser.add_mutually_exclusive_group()
+    spin.add_argument("--spin-rate", type=float, default=0, help="precession rate in muB/(eV fs)")
+    spin.add_argument(
+        "--spin-langevin",
+        dest="spin_bath",
+        type=float,
+        nargs=2,
+        metavar=("T_K", "ALPHA_T"),
+        help="fixed-length SIB spin bath with transverse damping",
+    )
+    spin.add_argument(
+        "--spin-glangevin",
+        dest="spin_bath",
+        type=float,
+        nargs=3,
+        metavar=("T_K", "ALPHA_T", "GAMMA_L"),
+        help="variable-length SIB spin bath, GAMMA_L in muB^2/(eV ps)",
+    )
+    parser.add_argument("--spin-seed", type=int, help="spin noise seed (default uses --seed)")
+    parser.add_argument("--freeze-lattice", action="store_true", help="evolve only the spins")
     parser.add_argument("--device", default="auto")
     parser.add_argument(
         "--tp-backend",
@@ -376,13 +453,21 @@ def main(argv=None):
     )
     parser.add_argument("--moment-key", help="override moment field name")
     args = vars(parser.parse_args(argv))
+    if args["spin_bath"] is not None:
+        try:
+            args["spin_bath"] = SpinSIB(*args["spin_bath"])
+        except ValueError as exc:
+            parser.error(str(exc))
     output = args.pop("output")
     if output.exists() or output.suffix.lower() not in (".xyz", ".extxyz"):
         parser.error("Choose a new .extxyz or .xyz output path")
     model, config = load_model_and_config(args.pop("model"))
     atoms = ase.io.read(args.pop("input"), index=args.pop("index"))
     frames = run_md(model, config, atoms, **args)
-    first = next(frames)
+    try:
+        first = next(frames)
+    except ValueError as exc:
+        parser.error(str(exc))
     output.parent.mkdir(parents=True, exist_ok=True)
     with output.open("x", encoding="utf-8") as handle:
         _write_frame(handle, first)

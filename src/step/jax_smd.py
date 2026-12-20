@@ -2,7 +2,10 @@
 
 from .jax_backend import JAXModel
 from .jax_backend.md import make_energy_fn, type_indices
+from .jax_backend.sib import SpinSIB
 from .training import load_model_and_config
+
+__all__ = ["SpinSIB", "load_potential"]
 
 
 def load_potential(checkpoint, symbols, displacement_fn, *, tp_backend="native"):

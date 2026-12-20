@@ -212,6 +212,90 @@ temperature and elapsed time. Vector values use 17 significant digits.
 step-potential md --model results/jax/best_model.pth --input examples/synthetic/test.extxyz --output results/jax/nvt.extxyz --ensemble nvt --temperature-K 300 --friction 0.01 --seed 7 --steps 100 --dt-fs 0.5 --every 10
 ```
 
+### SIB spin thermostats
+
+Choose one spin mode per run. These two options follow the STEP pair style
+and [FIX-SIB in Spin-MLIPs](https://github.com/luowh35/spin-mlips/tree/a86c14c43062b4d6200e4efdcb10b8fb0891b799/interface/FIX-SIB).
+
+| Spin option | LAMMPS fix | Dynamics |
+| --- | --- | --- |
+| `--spin-langevin T_K ALPHA_T` | `langevin/spin/sib` | Precession, transverse damping and noise at fixed length |
+| `--spin-glangevin T_K ALPHA_T GAMMA_L` | `glangevin/spin/sib` | Also updates the length by longitudinal drift and noise |
+
+For example, couple the lattice and variable-length spins to separate
+300 K baths, or hold the lattice fixed and evolve only the spin directions.
+
+```sh
+step-potential md --model results/jax/best_model.pth --input examples/synthetic/test.extxyz \
+  --steps 100 --dt-fs 0.5 --ensemble nvt --temperature-K 300 --seed 7 \
+  --spin-glangevin 300 0.05 235.75 --spin-seed 12345 --output results/jax/variable.extxyz
+step-potential md --model results/jax/best_model.pth --input examples/synthetic/test.extxyz \
+  --steps 100 --dt-fs 0.5 --freeze-lattice \
+  --spin-langevin 300 0.05 --spin-seed 12345 --output results/jax/directions.extxyz
+```
+
+- `T_K` is the spin bath target in kelvin. Zero removes noise and keeps
+  damping. `ALPHA_T` is nonnegative, dimensionless Gilbert damping.
+  `GAMMA_L` is a positive mobility in μB²/(eV ps), written as 1/(eV ps)
+  in FIX-SIB with moments in μB. The values above illustrate the interface.
+  Validate the longitudinal energy and full magnetic force across the
+  sampled moment range before using a checkpoint for fluctuating moments.
+- `--temperature-K` and `--ensemble` apply to the lattice. A spin bath can
+  exchange energy even with the default lattice Verlet integrator.
+  `--freeze-lattice` holds positions and momenta fixed. Omit lattice
+  temperature and NVT in this mode. Trajectory field `temperature_K` is
+  the kinetic temperature, and `spin_bath_temperature_K` records the spin
+  target. No instantaneous spin temperature is estimated.
+- Set `--spin-seed` to choose the spin noise stream. By default it is
+  derived independently from `--seed`. JAX and LAMMPS use different random
+  generators, so equal integers give different noise histories.
+- The driver updates magnetic types only. An exactly zero vector has no
+  direction and stays zero. Give each active site a nonzero initial moment.
+
+Each time step uses the initial and final atomic forces for the two momentum
+kicks. The spins advance by half a step at the old positions and half a
+step at the new positions. Each half-step uses the full field
+`F_m = −∂E/∂M`. For unit direction `s`, the FIX-SIB precession convention
+is `ds/dt = Ω × s` with `Ω = |M| F_m / ℏ` before damping and noise.
+The predictor and corrector share one transverse noise sample.
+For fluctuating moments, the Euler predictor uses the initial longitudinal
+force. The Heun corrector averages the initial and predicted projections
+and adds one independent Gaussian increment of variance
+`2 γ_L k_B T h` for half-step duration `h` in ps. The length reflects at
+zero. Check convergence with decreasing time step.
+
+The time step can affect the sampled distribution. For example, in the
+radial harmonic potential `E = κ (|M| − m₀)² / 2` with no transverse
+damping and no boundary crossings, the discrete update multiplies the
+deviation by `a = 1 − γ_L κ h + (γ_L κ h)² / 2` before adding noise.
+Its stationary variance is `2 γ_L k_B T h / (1 − a²)` when `|a| < 1`.
+For κ = 1 eV/μB², γ_L = 235.75 and T = 300 K, this gives
+`κ Var(|M|) / k_B` of 318.2 K at `--dt-fs 0.5` and 303.6 K at
+`--dt-fs 0.1`. The time step needed for a particular material depends
+on its longitudinal stiffness.
+
+In Python, pass `spin_bath=SpinSIB(300, 0.05, 235.75)` and `spin_seed=12345`
+to `step.jax_backend.md.run_md`. Omit the third bath parameter for fixed
+lengths. A custom [JAX-SMD loop](#jax-smd-interface) can supply its own
+noise. Constructing `SpinSIB` enables JAX x64, as does `load_potential`.
+Do this before converting double-precision inputs to JAX arrays.
+This example advances the Fe₂ spins by 0.25 fs at fixed positions.
+
+```python
+import jax
+from step.jax_smd import SpinSIB
+
+bath = SpinSIB(300, 0.05, 235.75)
+R, M = atoms.positions, atoms.arrays["magnetic_moment"]
+key, sample = jax.random.split(jax.random.PRNGKey(12345))
+noise = jax.random.normal(sample, (len(M), bath.noise_width), dtype=magnetic_forces.dtype)
+M_half = bath.half_step(M, magnetic_forces, lambda m: potential(R, m)[2], dt_fs=0.5, noise=noise)
+```
+
+Use fresh noise for the next half-step. For mixed species, pass a boolean
+`magnetic_mask` of shape `(N,)`. For fixed lengths, pass the initial
+`fixed_lengths` of shape `(N,)` to prevent cumulative roundoff.
+
 ## Use the potential inside JAX-MD
 
 For a single minimum-image box, `make_energy_fn` accepts JAX-MD Dense,
@@ -262,10 +346,24 @@ python -m pytest -q -s tests/test_jax_backend.py tests/test_jax_md.py
 The tests compare each output, loss, parameter gradient, optimizer state
 and EMA against PyTorch. They also compare NVE to ASE Velocity Verlet with
 PyTorch forces, NVT to JAX-MD, and spin steps to independent rotations with
-PyTorch magnetic forces. These are matched-input and short-trajectory
+PyTorch magnetic forces. The SIB tests rebuild the PyTorch graph at each
+stage, use the same Gaussian samples and solve the implicit 3 × 3 systems
+independently. They check moments, positions, momenta, energy, both forces
+and virial. One test replays the fields and noise recorded in a LAMMPS
+`glangevin/spin/sib` half-step, without requiring LAMMPS at test time.
+These are matched-input and short-trajectory
 checks. Floating-point reduction order, optimization decisions and chaotic
 dynamics can amplify small differences over long runs. Integration error
 and error against physical reference data are separate from backend parity.
+
+For a direct LAMMPS check we used `stable_2Aug2023_update3`, Spin-MLIPs
+`a86c14c`, five noncollinear Fe moments and two-layer, 32-channel FC and
+UVU models. Ten runs of ten 0.5 fs steps covered both baths, 0 and 300 K,
+and moving and frozen lattices. Replaying the recorded magnetic forces
+and Gaussian samples in JAX gave a maximum absolute moment component
+difference of 3.77e-15 μB across 20 consecutive half-steps. Recomputing
+the forces with the same weights in JAX FP64 and the LAMMPS FP32 export
+gave 3.32e-9 μB with the same noise.
 
 ### JAX-SMD timings with cuEquivariance
 
@@ -399,6 +497,30 @@ derivative evaluations in total per lattice step. The initial field
 carries over from the previous step. The models had random weights.
 Throughput and dynamics with a trained potential depend on its interactions,
 neighbor density, temperature and output settings.
+
+We timed the SIB baths separately for 1,000 steps on the same synthetic
+system. Each run used one RTX 4090, cuEquivariance, FP64, lattice Verlet,
+0.5 fs steps, a 300 K spin target, α = 0.05 and spin seed 12345. The
+variable-length runs used γ_L = 235.75. The average covers steps 41–1,000
+and includes rebuilding the list and returning each frame to the host.
+
+| Model | Fixed length, ms/step | Variable length, ms/step | Variable length, million steps/day |
+| --- | ---: | ---: | ---: |
+| UVU | 47.60 | 47.41 | 1.823 |
+| FC | 199.12 | 202.35 | 0.427 |
+
+Both SIB modes reuse the previous endpoint field. Each full lattice step
+needs three magnetic force evaluations and one final evaluation of all
+observables. The random weights do not constrain the moment length to the
+physical range of Fe. These timings measure computational cost only.
+
+For the first four variable-length steps, we independently integrated
+the same inputs and noise using 3 × 3 linear solves and forces from
+PyTorch `main` (`bfab62c`). The FC reference processed 128 receivers per
+block with all their neighbors. The maximum absolute component differences
+were 3.11e-15 μB (UVU) and 2.22e-15 μB (FC) for moments. Positions agreed
+exactly. Across both models the maximum total energy difference was
+2.98e-13 eV for the whole cell, within the 128-epsilon check.
 
 #### Three-layer reference and compilation time
 
