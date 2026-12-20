@@ -70,21 +70,51 @@ def _reference(model, atoms):
     }
 
 
+@pytest.mark.parametrize("radius", [2.0, 2.5, 5.2])
+def test_image_neighbors_match_ase(radius):
+    # Include coincident images, an atom just below 0, unwrapped positions,
+    # and pairs one floating-point step either side of the search boundary.
+    positions = np.array(
+        [
+            [0, 0, 0],
+            [-1e-18, 0, 0],
+            [np.nextafter(2.0, 0.0), 0, 0],
+            [2, 0, 0],
+            [np.nextafter(2.0, 3.0), 0, 0],
+            [10, 21, 0],
+        ]
+    )
+    atoms = Atoms("Fe6", positions=positions, cell=[5, 6, 7], pbc=True)
+
+    def sorted_edges(graph):
+        edges = np.column_stack(graph)
+        return edges[np.lexsort(edges.T[::-1])]
+
+    actual = md._image_neighbors(atoms, radius)
+    expected = neighbor_list("ijS", atoms, radius, self_interaction=False)
+    np.testing.assert_array_equal(sorted_edges(actual), sorted_edges(expected))
+
+
 @pytest.mark.parametrize(
-    "system,periodic,tp_backend",
+    "system,geometry,tp_backend",
     [
-        ("fc", True, "native"),
-        ("fc", False, "native"),
-        ("fc", False, "cueq"),
-        ("uvu", False, "cueq"),
+        ("fc", "triclinic", "native"),
+        ("fc", "open", "native"),
+        ("fc", "open", "cueq"),
+        ("uvu", "open", "cueq"),
+        ("fc", "orthorhombic", "cueq"),
+        ("uvu", "orthorhombic", "cueq"),
     ],
     indirect=["system"],
 )
-def test_velocity_verlet_matches_ase_and_torch(system, periodic, tp_backend):
+def test_velocity_verlet_matches_ase_and_torch(system, geometry, tp_backend):
     if tp_backend == "cueq":
         pytest.importorskip("cuequivariance_jax")
     model, config, atoms = system
-    if not periodic:
+    if geometry == "orthorhombic":
+        atoms.set_cell([12.0, 10.0, 11.0])
+        atoms.positions[1] += atoms.cell[0]
+    elif geometry == "open":
         # Initially no interactions. Atoms enter the cutoff during the run.
         atoms.pbc = False
         atoms.positions[:] = [[0, 0, 0], [3.01, 0, 0], [0, 5.2, 0]]

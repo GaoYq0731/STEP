@@ -14,6 +14,7 @@ from ase.calculators.singlepoint import SinglePointCalculator
 from ase.io.extxyz import output_column_format
 from ase.neighborlist import neighbor_list
 from jax_md import partition, simulate, space
+from scipy.spatial import cKDTree
 
 from ..training import load_model_and_config
 from .model import JAXModel, device_for
@@ -88,11 +89,35 @@ def make_energy_fn(model, params, numbers, moments, displacement_fn):
     return energy
 
 
+def _image_neighbors(atoms, radius):
+    """Return all directed pairs and their lattice shifts, including the skin."""
+    box = atoms.cell.diagonal()
+    if not (atoms.pbc.all() and atoms.cell.orthorhombic and np.all(box > 2 * radius)):
+        # A minimum-image search would discard valid images in small cells.
+        return neighbor_list("ijS", atoms, radius, self_interaction=False)
+
+    # Each pair has at most one image. Search in the wrapped cell, but
+    # reconstruct the shifts from the unwrapped coordinates used by Verlet.
+    position = atoms.positions
+    wrapped = np.remainder(position, box)
+    wrapped[wrapped == box] = 0  # Rounding just below zero can give exactly L.
+    tree = cKDTree(wrapped, boxsize=box)
+    # Include candidates within a few ulps of the boundary, then apply ASE's
+    # strict distance test in the original coordinates.
+    tol = 8 * np.finfo(float).eps * max(box.max(), np.abs(position).max())
+    i, j = tree.query_pairs(radius + tol, output_type="ndarray").T
+    delta = position[j] - position[i]
+    images = -np.rint(delta / box).astype(int)
+    keep = np.linalg.norm(delta + images * box, axis=1) < radius
+    i, j, images = i[keep], j[keep], images[keep]
+    dst, src = np.concatenate((i, j)), np.concatenate((j, i))
+    order = np.argsort(dst, kind="stable")
+    return dst[order], src[order], np.concatenate((images, -images))[order]
+
+
 def _neighbors(atoms, position, radius, device, model, capacity=0):
-    # A minimum-image displacement would discard valid edges in small cells.
-    # Use unwrapped coordinates and keep every directed image inside the skin.
     atoms.positions[:] = np.asarray(position)
-    dst, src, images = neighbor_list("ijS", atoms, radius, self_interaction=False)
+    dst, src, images = _image_neighbors(atoms, radius)
     n = len(dst)
     # Keep a reusable shape across rebuilds. Grow before padding if more
     # neighbors enter the skin, never truncate a real edge.
