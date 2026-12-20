@@ -88,6 +88,24 @@ def graph_cutoff(config):
     return cutoff
 
 
+def training_dtype(config):
+    settings = config["training"]
+    default = "float64" if settings.get("backend") == "jax" else "float32"
+    return settings.get("dtype", default)
+
+
+def validate_training_backend(config):
+    settings = config["training"]
+    backend = settings.get("backend", "torch")
+    if backend not in ("torch", "jax"):
+        raise ValueError("training.backend must be torch or jax")
+    tp_backend = settings.get("tp_backend", "native")
+    if tp_backend not in ("native", "cueq"):
+        raise ValueError("training.tp_backend must be native or cueq")
+    if tp_backend == "cueq" and backend != "jax":
+        raise ValueError("cuEquivariance requires training.backend=jax")
+
+
 def validate_config(config: Dict[str, Any], *, preprocessed=False) -> None:
     if not isinstance(config.get("elements"), list) or not config["elements"]:
         raise ValueError("elements must be a non-empty list of chemical symbols")
@@ -154,6 +172,9 @@ def validate_config(config: Dict[str, Any], *, preprocessed=False) -> None:
         raise ValueError("data.cell_label_key is required when cell labels are enabled")
 
     train = config["training"]
+    validate_training_backend(config)
+    if training_dtype(config) not in {"float32", "float64"}:
+        raise ValueError("training.dtype must be float32 or float64")
     if split_mode == "random" and not 0.0 < float(train["validation_fraction"]) < 1.0:
         raise ValueError("training.validation_fraction must lie strictly between 0 and 1")
     if train["loss_type"] not in {"mae", "mse"}:
@@ -177,11 +198,14 @@ def validate_config(config: Dict[str, Any], *, preprocessed=False) -> None:
         raise ValueError("training.allow_tf32 must be true or false")
 
 
-def load_config(path: str, *, preprocessed=False) -> Dict[str, Any]:
+def load_config(path: str, *, preprocessed=False, training_overrides=None) -> Dict[str, Any]:
     config_path = Path(path).expanduser().resolve()
     with config_path.open("r", encoding="utf-8") as handle:
         user_config = yaml.safe_load(handle) or {}
     config = _deep_update(copy.deepcopy(DEFAULT_CONFIG), user_config)
+    if training_overrides:
+        # Validate the effective backend and tensor product implementation together.
+        config["training"].update(training_overrides)
     validate_config(config, preprocessed=preprocessed)
     config["_config_dir"] = str(config_path.parent)
     return config

@@ -105,7 +105,7 @@ def test_explicit_split(example):
 def test_public_commands():
     from step.cli import COMMANDS
 
-    assert set(COMMANDS) == {"preprocess", "train", "evaluate", "export-lammps"}
+    assert set(COMMANDS) == {"preprocess", "train", "evaluate", "md", "export-lammps"}
 
 
 def test_separate_preprocessing_and_evaluation(example, tmp_path, capsys):
