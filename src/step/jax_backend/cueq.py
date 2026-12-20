@@ -81,7 +81,9 @@ def _fc_reduce(angular, radial, kernel, dst, nodes, paths):
         # Edges are in contiguous rows. Masked radial weights are exactly zero.
         a = angular.reshape(*dst.shape, -1)
         h = radial.reshape(*dst.shape, -1)
-        moments = jnp.einsum("bes,ber->bsr", a, h)
+        moments = jnp.einsum("bes,ber->bsr", a, h[:, :, :-1])
+        total = jnp.einsum("bes,be->bs", a, h[:, :, -1])
+        kernel, bias = kernel[:, :-1], kernel[:, -1]
     else:
         rows = _edge_blocks(dst, nodes)
         take = jnp.maximum(rows, 0)
@@ -92,7 +94,11 @@ def _fc_reduce(angular, radial, kernel, dst, nodes, paths):
     for region, part, dim, u, w in paths:
         projection = kernel[part].reshape(u, w, kernel.shape[1])
         block = moments[:, region].reshape(nodes, dim, u, kernel.shape[1])
-        result.append(jnp.einsum("bkur,uwr->bwk", block, projection))
+        y = jnp.einsum("bkur,uwr->bwk", block, projection)
+        if dst.ndim == 2:
+            shift = total[:, region].reshape(nodes, dim, u)
+            y += jnp.einsum("bku,uw->bwk", shift, bias[part].reshape(u, w))
+        result.append(y)
     return result
 
 
