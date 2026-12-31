@@ -29,6 +29,23 @@ step-potential --help
 
 The same commands are available through `python -m step`.
 
+## Choosing a backend
+
+PyTorch is the default for training and evaluation. Existing configurations
+work without JAX. Use the same checkout for all three options.
+
+| Backend | Installation from source | Flags for `train` and `evaluate` |
+| --- | --- | --- |
+| PyTorch (default) | `python -m pip install .` | None, or `--backend torch` |
+| JAX | `python -m pip install ".[jax]"` | `--backend jax` |
+| JAX with cuEquivariance | [Install the matching CUDA operators](docs/jax-md.md#cuequivariance) | `--backend jax --tp-backend cueq` |
+
+For a like-for-like training comparison, set the same `--dtype` on both
+backends and build fresh graphs at that precision. PyTorch defaults to
+`float32` and JAX to `float64`.
+To reproduce the original PyTorch-only code, use the
+[`pytorch-original` tag](https://github.com/GaoYq0731/STEP/tree/pytorch-original).
+
 ## Quick start
 
 The [synthetic Fe₂ dataset](examples/synthetic/) contains ten structures for

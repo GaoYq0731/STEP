@@ -13,6 +13,19 @@ python -m pip install .
 python -m step --help
 ```
 
+## 选择计算后端
+
+训练和评估默认使用 PyTorch。已有配置可以继续使用，无需安装 JAX。三种用法共用同一个主分支。
+
+| 后端 | 从源码安装 | 训练和评估命令的附加参数 |
+| --- | --- | --- |
+| PyTorch（默认） | `python -m pip install .` | 可省略，也可指定 `--backend torch` |
+| JAX | `python -m pip install ".[jax]"` | `--backend jax` |
+| JAX + cuEquivariance | [按 CUDA 版本安装对应算子](jax-md.md#cuequivariance) | `--backend jax --tp-backend cueq` |
+
+PyTorch 默认以 `float32` 训练，JAX 默认以 `float64` 训练。比较速度和精度时，请用 `--dtype` 显式指定相同精度。
+需要复现合并前的纯 PyTorch 代码时，可下载 [`pytorch-original` 标签对应的源码](https://github.com/GaoYq0731/STEP/tree/pytorch-original)。
+
 ## 训练
 
 [合成示例](../examples/synthetic/config.yaml) 用 10 个铁原子对结构进行训练和验证，另有 3 个测试结构。标签来自简谐键和自旋相互作用模型。示例在 CPU 上训练两轮，仅用于验证流程。
@@ -66,6 +79,8 @@ python -m step train --config examples/synthetic/config.yaml --backend jax --out
 python -m step evaluate --backend jax --verify-torch --model results/jax/best_model.pth --input examples/synthetic/test.extxyz --output results/jax/precision.json
 python -m step md --model results/jax/best_model.pth --input examples/synthetic/test.extxyz --steps 100 --dt-fs 0.5 --temperature-K 300 --output results/jax/nve.extxyz
 ```
+
+在 Windows 上，如果导入 JAX-MD 0.2.29 时提示缺少 `jaxlib.mlir._mlir_libs._triton_ext`，可以在当前环境执行 `python -m pip install "jax-md==0.2.28"`，再用 `python -m step md --help` 检查能否正常导入。
 
 两个后端共用 STEP v3 检查点。训练对照时请保持数据、随机种子、模型、批大小和精度一致。PyTorch 训练默认使用单精度，加 `--dtype float64` 可切换为双精度。评估默认沿用检查点精度。`--verify-torch` 会比较逐原子能量、总能量、原子力、磁力和维里张量，在 JSON 的 `jax_vs_torch.max_abs_error` 中给出最大绝对差。训练梯度、参数更新及短轨迹对照可用以下命令复验。
 

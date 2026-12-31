@@ -22,6 +22,11 @@ The example checks the implementation. Use a trained, validated potential for
 material simulations. For UVU, add `--edge-tp uvu` and choose another run
 directory. `python -m step` accepts the same arguments.
 
+On Windows, if importing `jax_md` with JAX-MD 0.2.29 fails because
+`jaxlib.mlir._mlir_libs._triton_ext` is missing, try
+`python -m pip install "jax-md==0.2.28"` in the same environment.
+Run `python -m step md --help` to check the import.
+
 ## JAX-SMD interface
 
 Load the STEP v3 checkpoint once. The caller advances positions and moments.
