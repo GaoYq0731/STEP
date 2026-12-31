@@ -9,6 +9,7 @@ COMMANDS = {
     "preprocess": ("fit", "Prepare graph files for training or evaluation"),
     "train": ("fit", "Train an FC or UVU potential"),
     "evaluate": ("evaluation", "Measure errors on labelled structures"),
+    "md": ("jax_backend.md", "Run JAX-MD dynamics with a STEP checkpoint"),
     "export-lammps": ("export_lammps", "Export and verify a TorchScript potential"),
 }
 

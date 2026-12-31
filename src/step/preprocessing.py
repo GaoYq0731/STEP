@@ -107,6 +107,7 @@ def atoms_to_graph(
     magnetic_force_key: str,
     cell_label_kind: str,
     cell_label_key: Optional[str],
+    dtype: torch.dtype = torch.float32,
 ) -> Dict[str, torch.Tensor]:
     atomic_numbers = [int(number) for number in atomic_numbers]
     if not atomic_numbers or len(set(atomic_numbers)) != len(atomic_numbers):
@@ -132,20 +133,20 @@ def atoms_to_graph(
     graph: Dict[str, torch.Tensor] = {
         "numbers": torch.as_tensor(type_indices_np, dtype=torch.long),
         "atomic_numbers": torch.as_tensor(atomic_numbers_np, dtype=torch.long),
-        "pos": torch.as_tensor(atoms.positions, dtype=torch.float32),
-        "cell": torch.as_tensor(cell, dtype=torch.float32),
-        "magmoms": torch.as_tensor(magmoms, dtype=torch.float32),
+        "pos": torch.as_tensor(atoms.positions, dtype=dtype),
+        "cell": torch.as_tensor(cell, dtype=dtype),
+        "magmoms": torch.as_tensor(magmoms, dtype=dtype),
         "edge_index": torch.as_tensor(np.stack((destination, source), axis=0), dtype=torch.long),
-        "shifts": torch.as_tensor(shifts, dtype=torch.float32),
+        "shifts": torch.as_tensor(shifts, dtype=dtype),
     }
-    graph["energy"] = torch.tensor(_energy(atoms), dtype=torch.float32)
-    graph["forces"] = torch.as_tensor(_forces(atoms), dtype=torch.float32)
+    graph["energy"] = torch.tensor(_energy(atoms), dtype=dtype)
+    graph["forces"] = torch.as_tensor(_forces(atoms), dtype=dtype)
     magnetic_forces = _vector_array(atoms, magnetic_force_key, required=False)
     virial = _cell_target(atoms, cell_label_kind, cell_label_key)
     if virial is not None:
-        graph["virial"] = torch.as_tensor(virial, dtype=torch.float32)
+        graph["virial"] = torch.as_tensor(virial, dtype=dtype)
     if magnetic_forces is not None:
-        graph["magnetic_forces"] = torch.as_tensor(magnetic_forces, dtype=torch.float32)
+        graph["magnetic_forces"] = torch.as_tensor(magnetic_forces, dtype=dtype)
     return graph
 
 
@@ -189,6 +190,7 @@ def preprocess_dataset(
     magnetic_force_key: str,
     cell_label_kind: str,
     cell_label_key: Optional[str],
+    dtype: torch.dtype = torch.float32,
 ) -> int:
     output_dir.mkdir(parents=True, exist_ok=True)
     marker = output_dir / ".incomplete"
@@ -224,6 +226,7 @@ def preprocess_dataset(
                 magnetic_force_key,
                 cell_label_kind,
                 cell_label_key,
+                dtype=dtype,
             )
         except Exception as exc:
             raise ValueError(f"failed to convert {source_name}: {exc}") from exc
@@ -231,6 +234,7 @@ def preprocess_dataset(
     if count == 0:
         raise ValueError(f"no structures were found in {input_path}")
     metadata = {
+        "dtype": str(dtype).split(".")[-1],
         "input_sha256": digest,
         "count": count,
         "cutoff": cutoff,

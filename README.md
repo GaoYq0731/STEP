@@ -4,7 +4,7 @@
 
 # STEP: Spin Tensor Equivariant Potential
 
-[中文快速入门](docs/quickstart.zh-CN.md) · [Training and evaluation](docs/training.md) · [LAMMPS export](docs/export.md)
+[中文快速入门](docs/quickstart.zh-CN.md) · [Training and evaluation](docs/training.md) · [JAX training and JAX-MD](docs/jax-md.md) · [LAMMPS export](docs/export.md)
 
 STEP is an SO(3)-equivariant interatomic potential for magnetic materials.
 It represents the total energy as a sum of atomic contributions that depend on
@@ -17,7 +17,7 @@ of all magnetic moments.
 
 ## Installation
 
-STEP requires Python 3.10 or later and PyTorch 2.6 or later. For GPU training,
+STEP requires Python 3.10 or later and a TorchScript-compatible PyTorch (2.6–2.15). For GPU training,
 install a CUDA build of PyTorch compatible with your system first.
 
 From the repository root, run
@@ -65,6 +65,28 @@ labels. Add `--output results/fc/metrics.json` to save the metrics or
 `--plot results/fc/parity.png` to save density plots as a 600 dpi PNG and a PDF.
 For preprocessed test data, pass the graph directory to `--input` and set
 `--batch-size` and `--num-workers`, or use an [evaluation YAML](configs/evaluate.yaml).
+
+### JAX training and JAX-MD
+
+The optional JAX backend trains and evaluates FC and UVU potentials with
+the same STEP v3 checkpoints. JAX training and MD default to float64.
+
+```sh
+python -m pip install ".[jax]"
+step-potential train --backend jax --config examples/synthetic/config.yaml --output-dir results/jax
+step-potential evaluate --backend jax --verify-torch --model results/jax/best_model.pth --input examples/synthetic/test.extxyz
+step-potential md --model results/jax/best_model.pth --input examples/synthetic/test.extxyz --steps 100 --dt-fs 0.5 --temperature-K 300 --output results/jax/nve.extxyz
+```
+
+For a spin–lattice dynamics loop, [the JAX-SMD interface](docs/jax-md.md#jax-smd-interface)
+returns energy, atomic forces and magnetic forces from positions and moments.
+For GPU acceleration, install [cuEquivariance](docs/jax-md.md#cuequivariance)
+and pass `--tp-backend cueq` on the CLI or `tp_backend="cueq"` to `load_potential`.
+The [two-layer example](examples/synthetic/jax-2x32.yaml) uses 32 channels.
+See the [JAX guide](docs/jax-md.md) for graph precision, backend comparisons,
+NVE, Langevin NVT, spin precession and the JAX-MD energy function.
+The [SIB spin thermostats](docs/jax-md.md#sib-spin-thermostats) support both
+fixed and fluctuating moment lengths, with an independent lattice temperature.
 
 ### LAMMPS export
 
