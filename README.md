@@ -1,10 +1,6 @@
-<p align="center">
-  <img src="docs/assets/step-logo.png" alt="STEP in yellow clay letters on purple steps" width="400">
-</p>
-
 # STEP: Spin Tensor Equivariant Potential
 
-[中文快速入门](docs/quickstart.zh-CN.md) · [Training and evaluation](docs/training.md) · [JAX training and JAX-MD](docs/jax-md.md) · [LAMMPS export](docs/export.md)
+[Release v0.2.0](https://github.com/GaoYq0731/STEP/releases/tag/v0.2.0) · [中文快速入门](docs/quickstart.zh-CN.md) · [Training and evaluation](docs/training.md) · [JAX and JAX-MD](docs/jax-md.md) · [LAMMPS export](docs/export.md)
 
 STEP is an SO(3)-equivariant interatomic potential for magnetic materials.
 It represents the total energy as a sum of atomic contributions that depend on
@@ -15,19 +11,36 @@ The energy is invariant under joint rotations of positions and magnetic moments.
 The `model.enforce_time_reversal` option also enforces invariance under reversal
 of all magnetic moments.
 
+## What's new in 0.2.0
+
+PyTorch remains the default. You can now train and evaluate FC and UVU models
+with JAX, check predictions against PyTorch with `--verify-torch`, and use
+cuEquivariance for tensor products. Both backends read STEP v3 checkpoints.
+
+The new [dynamics interface](docs/jax-md.md#fixed-cell-molecular-dynamics)
+supports fixed-cell NVE and Langevin NVT runs, spin precession and SIB spin
+thermostats. For custom integrators, use the
+[JAX-SMD interface](docs/jax-md.md#jax-smd-interface).
+
 ## Installation
 
-STEP requires Python 3.10 or later and a TorchScript-compatible PyTorch (2.6–2.15). For GPU training,
-install a CUDA build of PyTorch compatible with your system first.
+STEP requires Python 3.10 or later and a TorchScript-compatible PyTorch
+(`>=2.6,<2.16`). For GPU training, install a CUDA build of PyTorch compatible
+with your system first.
 
-From the repository root, run
+To run the examples with the v0.2.0 source and matching configuration files,
+use a fresh environment and run
 
 ```sh
+git clone --branch v0.2.0 --depth 1 https://github.com/GaoYq0731/STEP.git
+cd STEP
 python -m pip install .
-step-potential --help
+step-potential --version
 ```
 
-The same commands are available through `python -m step`.
+If you downloaded the source archive, extract it and run the last two commands
+from the directory containing `pyproject.toml`. The expected version is
+`0.2.0`. The same commands are available through `python -m step`.
 
 ## Choosing a backend
 
@@ -85,8 +98,10 @@ For preprocessed test data, pass the graph directory to `--input` and set
 
 ### JAX training and JAX-MD
 
-The optional JAX backend trains and evaluates FC and UVU potentials with
-the same STEP v3 checkpoints. JAX training and MD default to float64.
+The JAX example uses the same Fe₂ data. If you already ran the PyTorch
+example, set `data.processed_dir` in `examples/synthetic/config.yaml` to a
+fresh directory such as `graphs-jax64` before training. This lets STEP build
+double-precision graphs directly from the input structures.
 
 ```sh
 python -m pip install ".[jax]"
@@ -95,15 +110,10 @@ step-potential evaluate --backend jax --verify-torch --model results/jax/best_mo
 step-potential md --model results/jax/best_model.pth --input examples/synthetic/test.extxyz --steps 100 --dt-fs 0.5 --temperature-K 300 --output results/jax/nve.extxyz
 ```
 
-For a spin–lattice dynamics loop, [the JAX-SMD interface](docs/jax-md.md#jax-smd-interface)
-returns energy, atomic forces and magnetic forces from positions and moments.
-For GPU acceleration, install [cuEquivariance](docs/jax-md.md#cuequivariance)
-and pass `--tp-backend cueq` on the CLI or `tp_backend="cueq"` to `load_potential`.
-The [two-layer example](examples/synthetic/jax-2x32.yaml) uses 32 channels.
-See the [JAX guide](docs/jax-md.md) for graph precision, backend comparisons,
-NVE, Langevin NVT, spin precession and the JAX-MD energy function.
-The [SIB spin thermostats](docs/jax-md.md#sib-spin-thermostats) support both
-fixed and fluctuating moment lengths, with an independent lattice temperature.
+The [two-layer cuEquivariance example](examples/synthetic/jax-2x32.yaml) uses
+32 channels. See the [JAX guide](docs/jax-md.md#training-and-md-timings-with-cuequivariance)
+for benchmark settings and timings. For short runs, include compilation time
+when comparing backends.
 
 ### LAMMPS export
 
@@ -157,6 +167,9 @@ python -m pip install -e ".[dev]"
 python -m pytest -q
 ruff check src tests
 ```
+
+To include the optional backend tests on CPU, install
+`python -m pip install -e ".[cueq,dev]"` before running pytest.
 
 ## Citation
 

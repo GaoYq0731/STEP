@@ -1,4 +1,4 @@
-# STEP 中文快速入门
+# STEP 0.2.0 中文快速入门
 
 STEP 采用 [MIT 许可证](../LICENSE)。
 
@@ -6,10 +6,11 @@ STEP 支持 PyTorch 和 JAX 训练、评估、JAX-MD 动力学及 LAMMPS 导出�
 
 ## 安装
 
-在独立的 Python 环境中进入包含 `pyproject.toml` 的源码根目录。需要 Python 3.10 或更新版本。GPU 用户可先安装适配设备的 PyTorch。
+从 [v0.2.0 发布页](https://github.com/GaoYq0731/STEP/releases/tag/v0.2.0) 下载并解压源码，在独立的 Python 环境中进入包含 `pyproject.toml` 的目录。需要 Python 3.10 或更新版本。GPU 用户可先安装适配设备的 PyTorch。
 
 ```sh
 python -m pip install .
+python -m step --version
 python -m step --help
 ```
 

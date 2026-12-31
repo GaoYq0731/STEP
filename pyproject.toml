@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "step-potential"
-version = "0.1.3"
+version = "0.2.0"
 license = "MIT"
 license-files = ["LICENSE", "NOTICE.md"]
 description = "SO(3)-equivariant magnetic interatomic potential"
@@ -20,6 +20,11 @@ dependencies = [
   "matplotlib>=3.7",
   "tqdm>=4.66",
 ]
+
+[project.urls]
+Repository = "https://github.com/GaoYq0731/STEP"
+Documentation = "https://github.com/GaoYq0731/STEP#readme"
+Releases = "https://github.com/GaoYq0731/STEP/releases"
 
 [project.scripts]
 step-potential = "step.cli:main"
