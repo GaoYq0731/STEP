@@ -1,5 +1,6 @@
 """Cross-check JAX-MD with ASE integration and independently rebuilt STEP graphs."""
 
+from inspect import signature
 from pathlib import Path
 
 import ase.io
@@ -373,12 +374,18 @@ def test_langevin_matches_jax_md(system):
     init, apply = simulate.nvt_langevin(
         energy, shift, 0.81 * units.fs, 260 * units.kB, gamma=0.1 / units.fs
     )
+    # JAX-MD 0.2.28 samples thermal momenta even when given a momenta keyword.
+    # Start both integrators from the supplied ASE momenta on all versions.
+    momenta = jnp.asarray(atoms.get_momenta())
+    accepts_momenta = "momenta" in signature(init).parameters
     state = init(
         jax.random.PRNGKey(131),
         jnp.asarray(atoms.positions),
         mass=jnp.asarray(atoms.get_masses()),
-        momenta=jnp.asarray(atoms.get_momenta()),
+        **({"momenta": momenta} if accepts_momenta else {}),
     )
+    if not accepts_momenta:
+        state = state.set(momentum=momenta)
     for step, frame in enumerate(
         run_md(
             ref,
